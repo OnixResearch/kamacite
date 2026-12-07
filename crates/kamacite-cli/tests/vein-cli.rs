@@ -47,7 +47,7 @@ impl TestDirectory {
         Ok(Self { path })
     }
 
-    fn write(&self, name: &str, contents: &str) -> Result<PathBuf, std::io::Error> {
+    fn write(&self, name: &str, contents: &[u8]) -> Result<PathBuf, std::io::Error> {
         let path = self.path.join(name);
         fs::write(&path, contents)?;
         Ok(path)
@@ -118,7 +118,7 @@ fn validate_vein_audit_accepts_valid_input_and_rejects_invalid_jaccard()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::create("audit")?;
     let mut input = audit_input()?;
-    let valid_path = directory.write("valid.json", &serde_json::to_string(&input)?)?;
+    let valid_path = directory.write("valid.json", serde_json::to_string(&input)?.as_bytes())?;
     let receipt_path = directory.path.join("receipt.json");
     let valid = run(
         &directory.path,
@@ -146,7 +146,8 @@ fn validate_vein_audit_accepts_valid_input_and_rejects_invalid_jaccard()
     );
 
     input.findings[0].jaccard_millis = JACCARD_INVALID;
-    let invalid_path = directory.write("invalid.json", &serde_json::to_string(&input)?)?;
+    let invalid_path =
+        directory.write("invalid.json", serde_json::to_string(&input)?.as_bytes())?;
     let invalid = run(
         &directory.path,
         &[
@@ -171,10 +172,10 @@ fn validate_vein_audit_accepts_valid_input_and_rejects_invalid_jaccard()
 fn verify_nickel_equivalence_accepts_imported_refactor_and_rejects_changed_value()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::create("nickel")?;
-    directory.write("inline.ncl", INLINE_SOURCE)?;
-    directory.write("shared.ncl", SHARED_SOURCE)?;
-    directory.write("importing.ncl", IMPORTING_SOURCE)?;
-    directory.write("changed.ncl", CHANGED_SOURCE)?;
+    directory.write("inline.ncl", INLINE_SOURCE.as_bytes())?;
+    directory.write("shared.ncl", SHARED_SOURCE.as_bytes())?;
+    directory.write("importing.ncl", IMPORTING_SOURCE.as_bytes())?;
+    directory.write("changed.ncl", CHANGED_SOURCE.as_bytes())?;
     let receipt_path = directory.path.join("receipt.json");
 
     let equivalent = run(

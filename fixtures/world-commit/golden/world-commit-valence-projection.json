@@ -4,12 +4,12 @@
   "receipt_identity": {
     "domain": "receipt",
     "algorithm": "blake3",
-    "hex": "c69b5dd1ba624dd6ca6795f5e45ad10888aae1330e82586d50d3d7e5cffe5bdc"
+    "hex": "0701c6c6014b0bcefc9576a2b46e298b010b206847c19b4a1bf4d0bdbd296c2a"
   },
   "cohort_identity": {
     "domain": "compatibility",
     "algorithm": "blake3",
-    "hex": "ddf8f7adddadf0308cce0ff5ccf23aef1108863fca45e902f6e483ee7fc85b6c"
+    "hex": "5668ed0b6e16f0c12c8f502ed87c7819dbfef72a44617d3a06dbf00258ff2985"
   },
   "canonical_value_identity": {
     "domain": "canonical-value",
@@ -20,17 +20,17 @@
     {
       "domain": "adapter",
       "algorithm": "blake3",
-      "hex": "fb3b696925b442c93da5674ebca8ef8c1fbddfaf8a388ef1515ebe6133c841de"
+      "hex": "f746d41904241a6496d479a7b9355a90fd00bcd8077d480ab07f6b9ed52ef628"
     },
     {
       "domain": "adapter",
       "algorithm": "blake3",
-      "hex": "8a59ac1c1d45ae5b109ed0204ed5889b5eaa650c489475b77615128b9c254449"
+      "hex": "6a60cc11a9f0f38dcef57b4127ecc88a946556838f508dea161dfd8ca543bdee"
     },
     {
       "domain": "adapter",
       "algorithm": "blake3",
-      "hex": "a264ccecbfb43a932fe3ddfdc3a31694f988abe9332a24c009eca2a42cd6bd5e"
+      "hex": "428b304b5b2f25f87d5ff4cbb23d75e7370a4962bf5cf254d89a22a7c63d99b3"
     }
   ],
   "non_claims": [

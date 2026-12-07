@@ -221,23 +221,76 @@ struct NickelEquivalenceReceiptBody<'a> {
     non_claims: &'a [String],
 }
 
+#[derive(Default)]
+struct DiagnosticSink(Vec<Diagnostic>);
+
+impl DiagnosticSink {
+    fn push(&mut self, diagnostic: Diagnostic) {
+        self.0.push(diagnostic);
+    }
+
+    fn extend(&mut self, diagnostic: Option<Diagnostic>) {
+        self.0.extend(diagnostic);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn into_sorted(mut self) -> Vec<Diagnostic> {
+        self.0.sort();
+        self.0.dedup();
+        self.0
+    }
+}
+
+struct PreservesEncodeSpec<'a> {
+    schema_version: &'a str,
+    root_label: &'a str,
+    requirement: &'a str,
+}
+
 /// Validates a Vein seam/extraction audit and binds it into a canonical
 /// Preserves receipt plus a Valence projection. Findings are canonicalized
 /// into sorted order; extractions keep their declared application order.
 pub fn validate_vein_audit(input: &VeinAuditInput) -> Result<VeinAuditValidation, Vec<Diagnostic>> {
-    let mut diagnostics = Vec::new();
-    validate_audit_profile(input, &mut diagnostics);
-    validate_envelopes(
-        &input.source_envelopes,
-        "vein.source_envelopes",
-        &mut diagnostics,
-    );
-    validate_findings(input, &mut diagnostics);
-    validate_extractions(&input.extractions, &mut diagnostics);
+    let mut diagnostics = DiagnosticSink::default();
+    if input.schema_version != VEIN_AUDIT_SCHEMA_VERSION {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticCode::UnsupportedSchemaVersion,
+            REQUIREMENT_PROFILE,
+            "vein.schema_version",
+            "Vein audit schema version is unsupported",
+        ));
+    }
+    if [&input.profile_id, &input.vein_version]
+        .iter()
+        .any(|value| value.trim().is_empty())
+    {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticCode::IncompleteMetadata,
+            REQUIREMENT_PROFILE,
+            "vein.profile",
+            "Vein audit must name its profile and Vein producer version",
+        ));
+    }
+    if !matches!(
+        input.verification_role.as_str(),
+        VEIN_RECORDED_ONLY_ROLE | VEIN_BOUNDARY_ROLE
+    ) {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticCode::UnsupportedClaim,
+            REQUIREMENT_VALENCE,
+            "vein.verification_role",
+            "Vein evidence may use only recorded-only or boundary verification roles",
+        ));
+    }
+    diagnostics.validate_non_claims(&input.non_claims, "vein.non_claims");
+    diagnostics.validate_envelopes(&input.source_envelopes, "vein.source_envelopes");
+    diagnostics.validate_findings(input);
+    diagnostics.validate_extractions(&input.extractions);
     if !diagnostics.is_empty() {
-        diagnostics.sort();
-        diagnostics.dedup();
-        return Err(diagnostics);
+        return Err(diagnostics.into_sorted());
     }
     build_audit_validation(input).map_err(|diagnostic| vec![diagnostic])
 }
@@ -247,7 +300,7 @@ pub fn validate_vein_audit(input: &VeinAuditInput) -> Result<VeinAuditValidation
 pub fn validate_nickel_equivalence(
     input: &NickelEquivalenceInput,
 ) -> Result<NickelEquivalenceReceipt, Vec<Diagnostic>> {
-    let mut diagnostics = Vec::new();
+    let mut diagnostics = DiagnosticSink::default();
     for (envelope, field) in [
         (
             &input.before_envelope,
@@ -258,7 +311,7 @@ pub fn validate_nickel_equivalence(
             "vein.nickel_equivalence.after_envelope",
         ),
     ] {
-        validate_envelope(envelope, field, &mut diagnostics);
+        diagnostics.validate_envelope(envelope, field);
         if envelope.language != VEIN_NICKEL_LANGUAGE {
             diagnostics.push(Diagnostic::new(
                 DiagnosticCode::UnsupportedArtifactClass,
@@ -276,11 +329,7 @@ pub fn validate_nickel_equivalence(
             "Nickel equivalence must name the reference evaluator that produced both values",
         ));
     }
-    validate_non_claims(
-        &input.non_claims,
-        "vein.nickel_equivalence.non_claims",
-        &mut diagnostics,
-    );
+    diagnostics.validate_non_claims(&input.non_claims, "vein.nickel_equivalence.non_claims");
     let before = canonical_nickel_value_identity(
         &input.before_preserves_bytes,
         "vein.nickel_equivalence.before_preserves_bytes",
@@ -294,9 +343,7 @@ pub fn validate_nickel_equivalence(
         (before, after) => {
             diagnostics.extend(before.err());
             diagnostics.extend(after.err());
-            diagnostics.sort();
-            diagnostics.dedup();
-            return Err(diagnostics);
+            return Err(diagnostics.into_sorted());
         }
     };
     let equivalent = before_value_identity == after_value_identity;
@@ -313,9 +360,11 @@ pub fn validate_nickel_equivalence(
     };
     let preserves_bytes = encode_preserves(
         &body,
-        VEIN_NICKEL_EQUIVALENCE_SCHEMA_VERSION,
-        VEIN_NICKEL_EQUIVALENCE_ROOT_LABEL,
-        REQUIREMENT_NICKEL_EQUIVALENCE,
+        PreservesEncodeSpec {
+            schema_version: VEIN_NICKEL_EQUIVALENCE_SCHEMA_VERSION,
+            root_label: VEIN_NICKEL_EQUIVALENCE_ROOT_LABEL,
+            requirement: REQUIREMENT_NICKEL_EQUIVALENCE,
+        },
     )
     .map_err(|diagnostic| vec![diagnostic])?;
     Ok(NickelEquivalenceReceipt {
@@ -342,9 +391,11 @@ fn build_audit_validation(input: &VeinAuditInput) -> Result<VeinAuditValidation,
             &VeinSourceScope {
                 envelopes: &input.source_envelopes,
             },
-            VEIN_AUDIT_SCHEMA_VERSION,
-            VEIN_SOURCE_SCOPE_ROOT_LABEL,
-            REQUIREMENT_IDENTITY,
+            PreservesEncodeSpec {
+                schema_version: VEIN_AUDIT_SCHEMA_VERSION,
+                root_label: VEIN_SOURCE_SCOPE_ROOT_LABEL,
+                requirement: REQUIREMENT_IDENTITY,
+            },
         )?,
     );
     let findings_identity = compute_identity(
@@ -353,9 +404,11 @@ fn build_audit_validation(input: &VeinAuditInput) -> Result<VeinAuditValidation,
             &VeinFindingSet {
                 findings: &findings,
             },
-            VEIN_AUDIT_SCHEMA_VERSION,
-            VEIN_FINDINGS_ROOT_LABEL,
-            REQUIREMENT_IDENTITY,
+            PreservesEncodeSpec {
+                schema_version: VEIN_AUDIT_SCHEMA_VERSION,
+                root_label: VEIN_FINDINGS_ROOT_LABEL,
+                requirement: REQUIREMENT_IDENTITY,
+            },
         )?,
     );
     let body = VeinAuditReceiptBody {
@@ -372,9 +425,11 @@ fn build_audit_validation(input: &VeinAuditInput) -> Result<VeinAuditValidation,
     };
     let preserves_bytes = encode_preserves(
         &body,
-        VEIN_AUDIT_SCHEMA_VERSION,
-        VEIN_AUDIT_ROOT_LABEL,
-        REQUIREMENT_IDENTITY,
+        PreservesEncodeSpec {
+            schema_version: VEIN_AUDIT_SCHEMA_VERSION,
+            root_label: VEIN_AUDIT_ROOT_LABEL,
+            requirement: REQUIREMENT_IDENTITY,
+        },
     )?;
     let receipt_identity = compute_identity(IdentityDomain::Receipt, &preserves_bytes);
     let verified_extractions = input
@@ -390,18 +445,20 @@ fn build_audit_validation(input: &VeinAuditInput) -> Result<VeinAuditValidation,
         verification_role: input.verification_role.clone(),
         source_scope_identity: source_scope_identity.clone(),
         findings_identity: findings_identity.clone(),
-        finding_count: count(findings.len())?,
-        extraction_count: count(input.extractions.len())?,
-        verified_extraction_count: count(verified_extractions)?,
+        finding_count: to_u64_count(findings.len())?,
+        extraction_count: to_u64_count(input.extractions.len())?,
+        verified_extraction_count: to_u64_count(verified_extractions)?,
         non_claims: non_claims.clone(),
     };
     let valence_projection_identity = compute_identity(
         IdentityDomain::Projection,
         &encode_preserves(
             &valence_projection,
-            VEIN_VALENCE_SCHEMA_VERSION,
-            VEIN_VALENCE_ROOT_LABEL,
-            REQUIREMENT_VALENCE,
+            PreservesEncodeSpec {
+                schema_version: VEIN_VALENCE_SCHEMA_VERSION,
+                root_label: VEIN_VALENCE_ROOT_LABEL,
+                requirement: REQUIREMENT_VALENCE,
+            },
         )?,
     );
     Ok(VeinAuditValidation {
@@ -416,215 +473,176 @@ fn build_audit_validation(input: &VeinAuditInput) -> Result<VeinAuditValidation,
     })
 }
 
-fn validate_audit_profile(input: &VeinAuditInput, diagnostics: &mut Vec<Diagnostic>) {
-    if input.schema_version != VEIN_AUDIT_SCHEMA_VERSION {
-        diagnostics.push(Diagnostic::new(
-            DiagnosticCode::UnsupportedSchemaVersion,
-            REQUIREMENT_PROFILE,
-            "vein.schema_version",
-            "Vein audit schema version is unsupported",
-        ));
+impl DiagnosticSink {
+    fn validate_non_claims(&mut self, non_claims: &[String], field: &str) {
+        if non_claims.is_empty() || non_claims.iter().any(|claim| claim.trim().is_empty()) {
+            self.push(Diagnostic::new(
+                DiagnosticCode::MissingNonClaim,
+                REQUIREMENT_PROFILE,
+                field,
+                "Vein evidence must carry explicit non-empty non-claims",
+            ));
+        }
     }
-    if input.profile_id.trim().is_empty() || input.vein_version.trim().is_empty() {
-        diagnostics.push(Diagnostic::new(
-            DiagnosticCode::IncompleteMetadata,
-            REQUIREMENT_PROFILE,
-            "vein.profile",
-            "Vein audit must name its profile and Vein producer version",
-        ));
-    }
-    if !matches!(
-        input.verification_role.as_str(),
-        VEIN_RECORDED_ONLY_ROLE | VEIN_BOUNDARY_ROLE
-    ) {
-        diagnostics.push(Diagnostic::new(
-            DiagnosticCode::UnsupportedClaim,
-            REQUIREMENT_VALENCE,
-            "vein.verification_role",
-            "Vein evidence may use only recorded-only or boundary verification roles",
-        ));
-    }
-    validate_non_claims(&input.non_claims, "vein.non_claims", diagnostics);
-}
 
-fn validate_non_claims(non_claims: &[String], field: &str, diagnostics: &mut Vec<Diagnostic>) {
-    if non_claims.is_empty() || non_claims.iter().any(|claim| claim.trim().is_empty()) {
-        diagnostics.push(Diagnostic::new(
-            DiagnosticCode::MissingNonClaim,
-            REQUIREMENT_PROFILE,
-            field,
-            "Vein evidence must carry explicit non-empty non-claims",
-        ));
+    fn validate_envelope(&mut self, envelope: &VeinSourceEnvelope, field: &str) {
+        if envelope.path.is_empty() || envelope.language.is_empty() {
+            self.push(
+                Diagnostic::new(
+                    DiagnosticCode::IncompleteMetadata,
+                    REQUIREMENT_IDENTITY,
+                    field,
+                    "Vein source envelopes must name a path and language",
+                )
+                .with_detail("path", envelope.path.clone()),
+            );
+        }
+        if envelope
+            .source_identity
+            .validate_domain(IdentityDomain::Source)
+            .is_err()
+        {
+            self.push(
+                Diagnostic::new(
+                    DiagnosticCode::IdentityDomainMismatch,
+                    REQUIREMENT_IDENTITY,
+                    field,
+                    "Vein source envelopes must bind a source-domain BLAKE3 identity",
+                )
+                .with_detail("path", envelope.path.clone()),
+            );
+        }
     }
-}
 
-fn validate_envelope(
-    envelope: &VeinSourceEnvelope,
-    field: &str,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    if envelope.path.is_empty() || envelope.language.is_empty() {
-        diagnostics.push(
-            Diagnostic::new(
-                DiagnosticCode::IncompleteMetadata,
+    fn validate_envelopes(&mut self, envelopes: &[VeinSourceEnvelope], field: &str) {
+        for envelope in envelopes {
+            self.validate_envelope(envelope, field);
+        }
+        if envelopes
+            .windows(2)
+            .any(|pair| matches!(pair, [left, right] if left.path >= right.path))
+        {
+            self.push(Diagnostic::new(
+                DiagnosticCode::NonCanonicalInput,
                 REQUIREMENT_IDENTITY,
                 field,
-                "Vein source envelopes must name a path and language",
-            )
-            .with_detail("path", envelope.path.clone()),
-        );
+                "Vein source envelopes must be unique and sorted by path",
+            ));
+        }
     }
-    if envelope
-        .source_identity
-        .validate_domain(IdentityDomain::Source)
-        .is_err()
-    {
-        diagnostics.push(
-            Diagnostic::new(
-                DiagnosticCode::IdentityDomainMismatch,
-                REQUIREMENT_IDENTITY,
-                field,
-                "Vein source envelopes must bind a source-domain BLAKE3 identity",
-            )
-            .with_detail("path", envelope.path.clone()),
-        );
-    }
-}
 
-fn validate_envelopes(
-    envelopes: &[VeinSourceEnvelope],
-    field: &str,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    for envelope in envelopes {
-        validate_envelope(envelope, field, diagnostics);
+    fn validate_findings(&mut self, input: &VeinAuditInput) {
+        let declared_paths = input
+            .source_envelopes
+            .iter()
+            .map(|envelope| envelope.path.as_str())
+            .collect::<BTreeSet<_>>();
+        let mut seen = BTreeSet::new();
+        for (index, finding) in input.findings.iter().enumerate() {
+            let finding_diagnostic = |code, message: &str| {
+                Diagnostic::new(code, REQUIREMENT_FINDINGS, "vein.findings", message)
+                    .with_detail("index", index.to_string())
+            };
+            if [
+                &finding.rule_id,
+                &finding.language,
+                &finding.kind,
+                &finding.left_path,
+                &finding.left_symbol,
+                &finding.right_path,
+                &finding.right_symbol,
+            ]
+            .iter()
+            .any(|value| value.is_empty())
+            {
+                self.push(finding_diagnostic(
+                    DiagnosticCode::IncompleteMetadata,
+                    "Vein findings must name rule, language, kind, paths, and symbols",
+                ));
+            }
+            if finding.jaccard_millis > MAX_JACCARD_MILLIS {
+                self.push(finding_diagnostic(
+                    DiagnosticCode::UnsupportedClaim,
+                    "Vein jaccard_millis must be an integer in 0..=1000",
+                ));
+            }
+            if finding.left_start_line == 0 || finding.right_start_line == 0 {
+                self.push(finding_diagnostic(
+                    DiagnosticCode::SourceSpanFabrication,
+                    "Vein finding start lines are 1-based and must be nonzero",
+                ));
+            }
+            if !declared_paths.contains(finding.left_path.as_str())
+                || !declared_paths.contains(finding.right_path.as_str())
+            {
+                self.push(finding_diagnostic(
+                    DiagnosticCode::MissingSourceBytes,
+                    "Vein findings must reference declared source envelopes",
+                ));
+            }
+            if finding.left_path == finding.right_path
+                && finding.left_symbol == finding.right_symbol
+                && finding.left_start_line == finding.right_start_line
+            {
+                self.push(finding_diagnostic(
+                    DiagnosticCode::SourceSpanFabrication,
+                    "Vein findings must pair two distinct source sites",
+                ));
+            }
+            if !seen.insert(finding) {
+                self.push(finding_diagnostic(
+                    DiagnosticCode::DuplicateArtifactIdentity,
+                    "Vein findings must be unique",
+                ));
+            }
+        }
     }
-    if envelopes
-        .windows(2)
-        .any(|pair| matches!(pair, [left, right] if left.path >= right.path))
-    {
-        diagnostics.push(Diagnostic::new(
-            DiagnosticCode::NonCanonicalInput,
-            REQUIREMENT_IDENTITY,
-            field,
-            "Vein source envelopes must be unique and sorted by path",
-        ));
-    }
-}
 
-fn validate_findings(input: &VeinAuditInput, diagnostics: &mut Vec<Diagnostic>) {
-    let declared_paths = input
-        .source_envelopes
-        .iter()
-        .map(|envelope| envelope.path.as_str())
-        .collect::<BTreeSet<_>>();
-    let mut seen = BTreeSet::new();
-    for (index, finding) in input.findings.iter().enumerate() {
-        let finding_diagnostic = |code, message: &str| {
-            Diagnostic::new(code, REQUIREMENT_FINDINGS, "vein.findings", message)
-                .with_detail("index", index.to_string())
-        };
-        if [
-            &finding.rule_id,
-            &finding.language,
-            &finding.kind,
-            &finding.left_path,
-            &finding.left_symbol,
-            &finding.right_path,
-            &finding.right_symbol,
-        ]
-        .iter()
-        .any(|value| value.is_empty())
-        {
-            diagnostics.push(finding_diagnostic(
-                DiagnosticCode::IncompleteMetadata,
-                "Vein findings must name rule, language, kind, paths, and symbols",
-            ));
+    fn validate_extractions(&mut self, extractions: &[VeinExtractionArtifact]) {
+        let mut action_ids = BTreeSet::new();
+        for (index, extraction) in extractions.iter().enumerate() {
+            let extraction_diagnostic = |code, message: &str| {
+                Diagnostic::new(code, REQUIREMENT_EXTRACTIONS, "vein.extractions", message)
+                    .with_detail("index", index.to_string())
+            };
+            if extraction.action_id.is_empty() || extraction.kind.is_empty() {
+                self.push(extraction_diagnostic(
+                    DiagnosticCode::IncompleteMetadata,
+                    "Vein extractions must name an action ID and kind",
+                ));
+            }
+            if !action_ids.insert(extraction.action_id.as_str()) {
+                self.push(extraction_diagnostic(
+                    DiagnosticCode::DuplicateArtifactIdentity,
+                    "Vein extraction action IDs must be unique",
+                ));
+            }
+            if extraction.before_envelopes.is_empty() || extraction.after_envelopes.is_empty() {
+                self.push(extraction_diagnostic(
+                    DiagnosticCode::MissingSourceBytes,
+                    "Vein extractions must bind before and after source envelopes",
+                ));
+            }
+            if extraction
+                .verify_command
+                .as_ref()
+                .is_some_and(|command| command.trim().is_empty())
+                || (extraction.verified && extraction.verify_command.is_none())
+            {
+                self.push(extraction_diagnostic(
+                    DiagnosticCode::UnsupportedClaim,
+                    "verified Vein extractions must name the non-empty command that verified them",
+                ));
+            }
+            self.validate_envelopes(
+                &extraction.before_envelopes,
+                "vein.extractions.before_envelopes",
+            );
+            self.validate_envelopes(
+                &extraction.after_envelopes,
+                "vein.extractions.after_envelopes",
+            );
         }
-        if finding.jaccard_millis > MAX_JACCARD_MILLIS {
-            diagnostics.push(finding_diagnostic(
-                DiagnosticCode::UnsupportedClaim,
-                "Vein jaccard_millis must be an integer in 0..=1000",
-            ));
-        }
-        if finding.left_start_line == 0 || finding.right_start_line == 0 {
-            diagnostics.push(finding_diagnostic(
-                DiagnosticCode::SourceSpanFabrication,
-                "Vein finding start lines are 1-based and must be nonzero",
-            ));
-        }
-        if !declared_paths.contains(finding.left_path.as_str())
-            || !declared_paths.contains(finding.right_path.as_str())
-        {
-            diagnostics.push(finding_diagnostic(
-                DiagnosticCode::MissingSourceBytes,
-                "Vein findings must reference declared source envelopes",
-            ));
-        }
-        if finding.left_path == finding.right_path
-            && finding.left_symbol == finding.right_symbol
-            && finding.left_start_line == finding.right_start_line
-        {
-            diagnostics.push(finding_diagnostic(
-                DiagnosticCode::SourceSpanFabrication,
-                "Vein findings must pair two distinct source sites",
-            ));
-        }
-        if !seen.insert(finding) {
-            diagnostics.push(finding_diagnostic(
-                DiagnosticCode::DuplicateArtifactIdentity,
-                "Vein findings must be unique",
-            ));
-        }
-    }
-}
-
-fn validate_extractions(extractions: &[VeinExtractionArtifact], diagnostics: &mut Vec<Diagnostic>) {
-    let mut action_ids = BTreeSet::new();
-    for (index, extraction) in extractions.iter().enumerate() {
-        let extraction_diagnostic = |code, message: &str| {
-            Diagnostic::new(code, REQUIREMENT_EXTRACTIONS, "vein.extractions", message)
-                .with_detail("index", index.to_string())
-        };
-        if extraction.action_id.is_empty() || extraction.kind.is_empty() {
-            diagnostics.push(extraction_diagnostic(
-                DiagnosticCode::IncompleteMetadata,
-                "Vein extractions must name an action ID and kind",
-            ));
-        }
-        if !action_ids.insert(extraction.action_id.as_str()) {
-            diagnostics.push(extraction_diagnostic(
-                DiagnosticCode::DuplicateArtifactIdentity,
-                "Vein extraction action IDs must be unique",
-            ));
-        }
-        if extraction.before_envelopes.is_empty() || extraction.after_envelopes.is_empty() {
-            diagnostics.push(extraction_diagnostic(
-                DiagnosticCode::MissingSourceBytes,
-                "Vein extractions must bind before and after source envelopes",
-            ));
-        }
-        if extraction
-            .verify_command
-            .as_ref()
-            .is_some_and(|command| command.trim().is_empty())
-            || (extraction.verified && extraction.verify_command.is_none())
-        {
-            diagnostics.push(extraction_diagnostic(
-                DiagnosticCode::UnsupportedClaim,
-                "verified Vein extractions must name the non-empty command that verified them",
-            ));
-        }
-        validate_envelopes(
-            &extraction.before_envelopes,
-            "vein.extractions.before_envelopes",
-            diagnostics,
-        );
-        validate_envelopes(
-            &extraction.after_envelopes,
-            "vein.extractions.after_envelopes",
-            diagnostics,
-        );
     }
 }
 
@@ -682,15 +700,13 @@ fn canonical_non_claims(supplied: &[String], mandatory: &[&str]) -> Vec<String> 
 
 fn encode_preserves<T: Serialize>(
     value: &T,
-    schema_version: &str,
-    root_label: &str,
-    requirement: &str,
+    spec: PreservesEncodeSpec<'_>,
 ) -> Result<Vec<u8>, Diagnostic> {
     encode_typed_preserves(
         value,
         PreservesSchema {
-            schema_version,
-            root_label,
+            schema_version: spec.schema_version,
+            root_label: spec.root_label,
         },
         PreservesLimits::default(),
     )
@@ -698,15 +714,15 @@ fn encode_preserves<T: Serialize>(
     .map_err(|error| {
         Diagnostic::new(
             DiagnosticCode::MalformedProjectionOutput,
-            requirement,
-            root_label,
+            spec.requirement,
+            spec.root_label,
             format!("Vein canonical Preserves encoding failed: {error}"),
         )
     })
 }
 
-fn count(length: usize) -> Result<u64, Diagnostic> {
-    u64::try_from(length).map_err(|_| {
+fn to_u64_count(entry_count: usize) -> Result<u64, Diagnostic> {
+    u64::try_from(entry_count).map_err(|_| {
         Diagnostic::new(
             DiagnosticCode::ResourceLimitExceeded,
             REQUIREMENT_VALENCE,
@@ -730,41 +746,67 @@ mod tests {
     const JACCARD_SIMILAR: u32 = 875;
     const JACCARD_INVALID: u32 = 1001;
 
-    fn envelope(path: &str, language: &str, bytes: &[u8]) -> VeinSourceEnvelope {
+    struct EnvelopeFixture<'a> {
+        path: &'a str,
+        language: &'a str,
+        bytes: &'a [u8],
+    }
+
+    fn envelope(fixture: EnvelopeFixture<'_>) -> VeinSourceEnvelope {
         VeinSourceEnvelope {
-            path: path.to_string(),
-            language: language.to_string(),
-            source_identity: compute_identity(IdentityDomain::Source, bytes),
-            byte_len: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            path: fixture.path.to_string(),
+            language: fixture.language.to_string(),
+            source_identity: compute_identity(IdentityDomain::Source, fixture.bytes),
+            byte_len: u64::try_from(fixture.bytes.len()).unwrap_or(u64::MAX),
         }
     }
 
-    fn finding(left_line: u32, right_line: u32) -> VeinSeamFinding {
+    struct FindingLines {
+        left: u32,
+        right: u32,
+    }
+
+    fn finding(lines: FindingLines) -> VeinSeamFinding {
         VeinSeamFinding {
             rule_id: "near-clone".to_string(),
             language: "rust".to_string(),
             kind: "function".to_string(),
             left_path: "src/a.rs".to_string(),
             left_symbol: "a".to_string(),
-            left_start_line: left_line,
+            left_start_line: lines.left,
             right_path: "src/b.rs".to_string(),
             right_symbol: "b".to_string(),
-            right_start_line: right_line,
+            right_start_line: lines.right,
             jaccard_millis: JACCARD_SIMILAR,
         }
     }
 
     fn valid_input() -> VeinAuditInput {
-        let a = envelope("src/a.rs", "rust", SOURCE_A);
-        let b = envelope("src/b.rs", "rust", SOURCE_B);
-        let shared = envelope("src/shared.rs", "rust", SOURCE_SHARED);
+        let a = envelope(EnvelopeFixture {
+            path: "src/a.rs",
+            language: "rust",
+            bytes: SOURCE_A,
+        });
+        let b = envelope(EnvelopeFixture {
+            path: "src/b.rs",
+            language: "rust",
+            bytes: SOURCE_B,
+        });
+        let shared = envelope(EnvelopeFixture {
+            path: "src/shared.rs",
+            language: "rust",
+            bytes: SOURCE_SHARED,
+        });
         VeinAuditInput {
             schema_version: VEIN_AUDIT_SCHEMA_VERSION.to_string(),
             profile_id: "vein-default".to_string(),
             vein_version: "vein 0.1.0".to_string(),
             verification_role: VEIN_BOUNDARY_ROLE.to_string(),
             source_envelopes: vec![a.clone(), b.clone()],
-            findings: vec![finding(1, 1), finding(1, 7)],
+            findings: vec![
+                finding(FindingLines { left: 1, right: 1 }),
+                finding(FindingLines { left: 1, right: 7 }),
+            ],
             extractions: vec![VeinExtractionArtifact {
                 action_id: "extract-three".to_string(),
                 kind: "extract-function".to_string(),
@@ -798,16 +840,16 @@ mod tests {
 
     fn equivalence_input(before_json: &[u8], after_json: &[u8]) -> NickelEquivalenceInput {
         NickelEquivalenceInput {
-            before_envelope: envelope(
-                "before.ncl",
-                VEIN_NICKEL_LANGUAGE,
-                b"{ port = 8080, name = \"svc\" }",
-            ),
-            after_envelope: envelope(
-                "after.ncl",
-                VEIN_NICKEL_LANGUAGE,
-                b"let shared = import \"./shared.ncl\" in { name = \"svc\", port = shared.port }",
-            ),
+            before_envelope: envelope(EnvelopeFixture {
+                path: "before.ncl",
+                language: VEIN_NICKEL_LANGUAGE,
+                bytes: b"{ port = 8080, name = \"svc\" }",
+            }),
+            after_envelope: envelope(EnvelopeFixture {
+                path: "after.ncl",
+                language: VEIN_NICKEL_LANGUAGE,
+                bytes: b"let shared = import \"./shared.ncl\" in { name = \"svc\", port = shared.port }",
+            }),
             before_preserves_bytes: nickel_value(before_json),
             after_preserves_bytes: nickel_value(after_json),
             evaluator_id: "nickel-reference-cli:test".to_string(),

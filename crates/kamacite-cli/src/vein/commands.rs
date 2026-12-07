@@ -33,7 +33,7 @@ const EQUIVALENCE_NON_CLAIM: &str =
     "verify-nickel-equivalence compares evaluated export values, not source text";
 
 #[derive(Clone, Debug)]
-pub struct VeinAuditArgs {
+pub struct AuditArgs {
     input: PathBuf,
     output: Option<PathBuf>,
 }
@@ -47,13 +47,13 @@ pub struct NickelEquivalenceArgs {
 }
 
 #[derive(Serialize)]
-struct VeinAuditReport {
+struct AuditReport {
     passed: bool,
     validation: Option<VeinAuditValidation>,
     diagnostics: Vec<Diagnostic>,
 }
 
-pub fn parse_vein_audit_args(mut args: impl Iterator<Item = String>) -> CliResult<VeinAuditArgs> {
+pub fn parse_audit_args(mut args: impl Iterator<Item = String>) -> CliResult<AuditArgs> {
     let mut input = None;
     let mut output = None;
     while let Some(flag) = args.next() {
@@ -69,7 +69,7 @@ pub fn parse_vein_audit_args(mut args: impl Iterator<Item = String>) -> CliResul
     }
     let input =
         input.ok_or_else(|| CliError("validate-vein-audit requires --input".to_string()))?;
-    Ok(VeinAuditArgs { input, output })
+    Ok(AuditArgs { input, output })
 }
 
 pub fn parse_nickel_equivalence_args(
@@ -106,7 +106,7 @@ pub fn parse_nickel_equivalence_args(
     })
 }
 
-pub fn run_validate_vein_audit(args: &VeinAuditArgs) -> CliResult<i32> {
+pub fn run_validate_audit(args: &AuditArgs) -> CliResult<i32> {
     let input_bytes = read_ambient_path(&args.input)?;
     let input: VeinAuditInput = serde_json::from_slice(&input_bytes).map_err(|error| {
         CliError(format!(
@@ -115,12 +115,12 @@ pub fn run_validate_vein_audit(args: &VeinAuditArgs) -> CliResult<i32> {
         ))
     })?;
     let report = match validate_vein_audit(&input) {
-        Ok(validation) => VeinAuditReport {
+        Ok(validation) => AuditReport {
             passed: true,
             validation: Some(validation),
             diagnostics: Vec::new(),
         },
-        Err(diagnostics) => VeinAuditReport {
+        Err(diagnostics) => AuditReport {
             passed: false,
             validation: None,
             diagnostics,

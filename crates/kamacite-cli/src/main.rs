@@ -206,7 +206,7 @@ enum Command {
     EmitFunctionAddressReceipt(FunctionAddressReceiptArgs),
     MigratePreserves(MigratePreservesArgs),
     Docs(DocsArgs),
-    ValidateVeinAudit(vein_commands::VeinAuditArgs),
+    ValidateVeinAudit(vein_commands::AuditArgs),
     VerifyNickelEquivalence(vein_commands::NickelEquivalenceArgs),
     Help,
 }
@@ -962,7 +962,7 @@ fn run() -> CliResult<i32> {
         Command::EmitFunctionAddressReceipt(args) => run_emit_function_address_receipt(args),
         Command::MigratePreserves(args) => run_migrate_preserves(args),
         Command::Docs(args) => run_docs(args),
-        Command::ValidateVeinAudit(args) => vein_commands::run_validate_vein_audit(&args),
+        Command::ValidateVeinAudit(args) => vein_commands::run_validate_audit(&args),
         Command::VerifyNickelEquivalence(args) => {
             vein_commands::run_verify_nickel_equivalence(&args)
         }
@@ -991,7 +991,7 @@ fn parse_command(args: Vec<String>) -> CliResult<Command> {
         "migrate-preserves" => parse_migrate_preserves_args(args_iter.collect()),
         "docs" => parse_docs_args(args_iter.collect()),
         "validate-vein-audit" => {
-            vein_commands::parse_vein_audit_args(args_iter).map(Command::ValidateVeinAudit)
+            vein_commands::parse_audit_args(args_iter).map(Command::ValidateVeinAudit)
         }
         "verify-nickel-equivalence" => vein_commands::parse_nickel_equivalence_args(args_iter)
             .map(Command::VerifyNickelEquivalence),
