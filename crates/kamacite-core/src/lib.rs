@@ -58,6 +58,8 @@ mod spacewasm_valence;
 mod steel_execution;
 #[path = "valence/export.rs"]
 mod valence_export;
+#[path = "vein/audit.rs"]
+mod vein_audit;
 #[path = "wasm/component.rs"]
 mod wasm_component;
 #[path = "wasm/component/valence.rs"]
@@ -181,7 +183,7 @@ pub use nickel_preserves::{
     NickelExportIdentity, NickelExportIdentityKind, NickelJsonPreservesRoot,
     NickelJsonPreservesValue, NickelPreservesAdaptation, NickelPreservesError,
     NickelPreservesLimits, NickelPreservesProfile, NickelPreservesReceipt,
-    NickelPreservesReceiptBody, adapt_admitted_nickel_json_export,
+    NickelPreservesReceiptBody, adapt_admitted_nickel_json_export, nickel_json_to_preserves,
 };
 pub use nickel_sandbox::{
     NICKEL_SANDBOX_CPU_SECONDS, NICKEL_SANDBOX_DIAGNOSTIC_LIMIT_BYTES,
@@ -268,6 +270,14 @@ pub use valence_export::{
     ValenceReceiptExportBody, ValenceReceiptExportEnvelope, ValenceReceiptExportInput,
     ValenceReceiptExportResult, ValidatedValenceExportConformance, admit_valence_conformance,
     export_identity_key, export_valence_receipt, valence_conformance_identity,
+};
+pub use vein_audit::{
+    NickelEquivalenceInput, NickelEquivalenceReceipt, VEIN_AUDIT_SCHEMA_VERSION,
+    VEIN_BOUNDARY_ROLE, VEIN_NICKEL_EQUIVALENCE_NON_CLAIMS, VEIN_NICKEL_EQUIVALENCE_SCHEMA_VERSION,
+    VEIN_NICKEL_LANGUAGE, VEIN_RECORDED_ONLY_ROLE, VEIN_STRUCTURAL_NON_CLAIM,
+    VEIN_VALENCE_SCHEMA_VERSION, VeinAuditInput, VeinAuditValidation, VeinExtractionArtifact,
+    VeinSeamFinding, VeinSourceEnvelope, VeinValenceProjection, validate_nickel_equivalence,
+    validate_vein_audit,
 };
 pub use wasm_component::{
     WASM_COMPONENT_ARTIFACT_KIND, WASM_COMPONENT_DESCRIPTOR_SCHEMA,

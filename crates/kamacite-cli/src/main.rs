@@ -32,6 +32,8 @@
 
 #[path = "nickel/preserves/adapter.rs"]
 mod nickel_preserves_adapter;
+#[path = "vein/commands.rs"]
+mod vein_commands;
 
 use kamacite_cli::nickel_sandbox::{
     NickelSandboxFile, NickelSandboxRequest, inheritable_sandbox_data_file, resolve_command,
@@ -204,6 +206,8 @@ enum Command {
     EmitFunctionAddressReceipt(FunctionAddressReceiptArgs),
     MigratePreserves(MigratePreservesArgs),
     Docs(DocsArgs),
+    ValidateVeinAudit(vein_commands::VeinAuditArgs),
+    VerifyNickelEquivalence(vein_commands::NickelEquivalenceArgs),
     Help,
 }
 
@@ -958,6 +962,10 @@ fn run() -> CliResult<i32> {
         Command::EmitFunctionAddressReceipt(args) => run_emit_function_address_receipt(args),
         Command::MigratePreserves(args) => run_migrate_preserves(args),
         Command::Docs(args) => run_docs(args),
+        Command::ValidateVeinAudit(args) => vein_commands::run_validate_vein_audit(&args),
+        Command::VerifyNickelEquivalence(args) => {
+            vein_commands::run_verify_nickel_equivalence(&args)
+        }
         Command::Help => {
             print_help();
             Ok(EXIT_SUCCESS)
@@ -982,6 +990,11 @@ fn parse_command(args: Vec<String>) -> CliResult<Command> {
         "emit-function-address-receipt" => parse_function_address_receipt_args(args_iter.collect()),
         "migrate-preserves" => parse_migrate_preserves_args(args_iter.collect()),
         "docs" => parse_docs_args(args_iter.collect()),
+        "validate-vein-audit" => {
+            vein_commands::parse_vein_audit_args(args_iter).map(Command::ValidateVeinAudit)
+        }
+        "verify-nickel-equivalence" => vein_commands::parse_nickel_equivalence_args(args_iter)
+            .map(Command::VerifyNickelEquivalence),
         "help" | "--help" | "-h" => Ok(Command::Help),
         unknown => Err(CliError(format!("unknown command: {unknown}"))),
     }
@@ -4137,7 +4150,9 @@ fn print_help() {
          kamacite-validate export-valence-receipt --receipt PATH --conformance PATH [--root PATH] [--source-spans PATH] [--golden PATH] [--update-golden] [--update-report PATH]\n\
          kamacite-validate emit-function-address-receipt --report PATH --source KEY=PATH [--root PATH] [--out PATH] [--valence-out PATH]\n\
          kamacite-validate migrate-preserves [--root PATH] [--manifest PATH] [--manifest-source PATH] [--update] [--report PATH]\n\
-         kamacite-validate docs collect|check|render|run-cells|update [--root PATH] [--config PATH] [--contract PATH] [--manifest PATH] [--evaluator-command PATH] [--format FORMAT] [--profile PROFILE] [--target TARGET] [--dry-run]"
+         kamacite-validate docs collect|check|render|run-cells|update [--root PATH] [--config PATH] [--contract PATH] [--manifest PATH] [--evaluator-command PATH] [--format FORMAT] [--profile PROFILE] [--target TARGET] [--dry-run]\n\
+         kamacite-validate validate-vein-audit --input PATH [--output PATH]\n\
+         kamacite-validate verify-nickel-equivalence --before PATH --after PATH [--output PATH] [--evaluator-command PATH]"
     );
 }
 

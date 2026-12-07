@@ -291,6 +291,8 @@ nix run .#kamacite -- migrate-preserves --root . --manifest fixtures/manifest.js
 nix run .#kamacite -- export-valence-receipt --root . --receipt fixtures/golden/source-envelope.valid.nickel-minimal.receipt.json --conformance fixtures/valence-export/conformance.json --golden fixtures/valence-export/golden/source-envelope.valid.nickel-minimal.valence-export.json
 nix run .#kamacite -- docs check --root .
 nix run .#kamacite -- docs render --root . --format markdown
+nix run .#kamacite -- validate-vein-audit --input vein-audit.json --output vein-audit.receipt.json
+nix run .#kamacite -- verify-nickel-equivalence --before before.ncl --after after.ncl --output equivalence.receipt.json
 nix flake check
 # Default validation is receipt-only: it binds the exact source, closed contract, evaluator profile, and complete projection bytes before fixture IO or golden trust.
 # generate-manifest is the explicit live Nickel check; only --update rewrites the JSON projection and its checked generation receipt.
@@ -304,6 +306,8 @@ nix flake check
 # Documentation actions evaluate their checked Nickel config and emit completion receipts; run-cells and non-dry-run update fail until actual execution or mutation evidence exists.
 # Every --root child path rejects absolute, parent, and symlink traversal; mutation uses confined temporary-file replacement.
 # ast-grep audit receipts bind syntax-only rules, parser identities, fixture coverage, spans, dry-run codemods, and boundary-role Valence projections; they do not prove adapter semantics.
+# Vein audit receipts bind source envelopes, integer-millis seam findings, and extraction before/after envelopes into canonical Preserves plus a boundary-role Valence projection; structural similarity or mechanical extraction does not prove general semantic equivalence.
+# verify-nickel-equivalence evaluates both files in place with the reference Nickel CLI, maps each JSON export through the admitted Nickel Preserves profile, and exits 0 only when the canonical values match; it binds only the named top-level source bytes, not the import closure, contracts, or unevaluated source.
 # The Clippy restriction profile is compiler source-shape evidence only; passing does not prove canonical semantics, runtime determinism, panic freedom, memory safety, compiler correctness, formal proof, whole-program correctness, or release eligibility.
 ```
 

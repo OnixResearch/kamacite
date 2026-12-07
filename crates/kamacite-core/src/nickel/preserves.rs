@@ -437,36 +437,7 @@ pub fn adapt_admitted_nickel_json_export(
 ) -> Result<NickelPreservesAdaptation, NickelPreservesError> {
     let profile = parse_and_validate_profile(profile_bytes, canonical_codec)?;
     validate_admitted_export(admitted)?;
-    if admitted.json_bytes.len() > profile.limits.max_input_bytes {
-        return Err(NickelPreservesError::InputLimit {
-            actual: admitted.json_bytes.len(),
-            limit: profile.limits.max_input_bytes,
-        });
-    }
-    validate_numeric_lexeme_lengths(
-        &admitted.json_bytes,
-        profile.limits.max_numeric_lexeme_bytes,
-    )?;
-    let StrictJsonValue(json) = serde_json::from_slice::<StrictJsonValue>(&admitted.json_bytes)
-        .map_err(|error| NickelPreservesError::MalformedJson(error.to_string()))?;
-    let mut state = MappingState {
-        limits: &profile.limits,
-        total_values: 0,
-    };
-    let value = map_json_value(&json, ROOT_DEPTH, &mut state)?;
-    let root = NickelJsonPreservesRoot {
-        mapping_profile: profile.mapping_profile.clone(),
-        value,
-    };
-    let canonical_artifact = encode_typed_preserves(
-        &root,
-        PreservesSchema {
-            schema_version: &profile.preserves_schema_version,
-            root_label: &profile.preserves_root_label,
-        },
-        preserves_limits(&profile.limits),
-    )
-    .map_err(|error| NickelPreservesError::Codec(error.to_string()))?;
+    let canonical_artifact = map_json_to_canonical_preserves(&admitted.json_bytes, &profile)?;
     let profile_identity = AdapterIdentity::compute(profile_bytes);
     let json_projection_identity = ProjectionIdentity::compute(&admitted.json_bytes);
     let canonical_codec_identity = AdapterIdentity::compute(canonical_codec.as_bytes());
@@ -518,6 +489,51 @@ pub fn adapt_admitted_nickel_json_export(
         review_text_identity,
         receipt,
     })
+}
+
+/// Maps exact Nickel JSON export bytes to the canonical Preserves value under
+/// the admitted mapping profile, without nickel-export manifest admission.
+/// Callers own evaluator provenance; this binds only the decoded export value.
+pub fn nickel_json_to_preserves(
+    json_bytes: &[u8],
+    profile_bytes: &[u8],
+    canonical_codec: &str,
+) -> Result<CanonicalPreservesArtifact, NickelPreservesError> {
+    let profile = parse_and_validate_profile(profile_bytes, canonical_codec)?;
+    map_json_to_canonical_preserves(json_bytes, &profile)
+}
+
+fn map_json_to_canonical_preserves(
+    json_bytes: &[u8],
+    profile: &NickelPreservesProfile,
+) -> Result<CanonicalPreservesArtifact, NickelPreservesError> {
+    if json_bytes.len() > profile.limits.max_input_bytes {
+        return Err(NickelPreservesError::InputLimit {
+            actual: json_bytes.len(),
+            limit: profile.limits.max_input_bytes,
+        });
+    }
+    validate_numeric_lexeme_lengths(json_bytes, profile.limits.max_numeric_lexeme_bytes)?;
+    let StrictJsonValue(json) = serde_json::from_slice::<StrictJsonValue>(json_bytes)
+        .map_err(|error| NickelPreservesError::MalformedJson(error.to_string()))?;
+    let mut state = MappingState {
+        limits: &profile.limits,
+        total_values: 0,
+    };
+    let value = map_json_value(&json, ROOT_DEPTH, &mut state)?;
+    let root = NickelJsonPreservesRoot {
+        mapping_profile: profile.mapping_profile.clone(),
+        value,
+    };
+    encode_typed_preserves(
+        &root,
+        PreservesSchema {
+            schema_version: &profile.preserves_schema_version,
+            root_label: &profile.preserves_root_label,
+        },
+        preserves_limits(&profile.limits),
+    )
+    .map_err(|error| NickelPreservesError::Codec(error.to_string()))
 }
 
 fn parse_and_validate_profile(
