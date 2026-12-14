@@ -19,13 +19,13 @@
 //! Preserves projections of evaluated JSON-compatible export values.
 
 use crate::diagnostic::{Diagnostic, DiagnosticCode};
-use crate::identity::{IdentityDomain, WireIdentity, compute_identity};
+use crate::identity::{Blake3Hex, IdentityDomain, WireIdentity, compute_identity};
 use crate::nickel_preserves::{
     NICKEL_PRESERVES_MAPPING_PROFILE, NICKEL_PRESERVES_ROOT_LABEL, NICKEL_PRESERVES_SCHEMA_VERSION,
 };
 use crate::preserves_codec::{
-    PreservesLimits, PreservesSchema, PreservesSyntax, canonicalize_preserves,
-    encode_typed_preserves,
+    PRESERVES_CANONICAL_CODEC, PreservesLimits, PreservesSchema, PreservesSyntax,
+    canonicalize_preserves, encode_typed_preserves,
 };
 use preserves::ValueImpl;
 use serde::{Deserialize, Serialize};
@@ -34,9 +34,14 @@ use std::collections::BTreeSet;
 pub const VEIN_AUDIT_SCHEMA_VERSION: &str = "kamacite.vein-audit.v1";
 pub const VEIN_VALENCE_SCHEMA_VERSION: &str = "kamacite.vein-valence.v1";
 pub const VEIN_NICKEL_EQUIVALENCE_SCHEMA_VERSION: &str = "kamacite.vein-nickel-equivalence.v1";
+pub const VEIN_PROOF_CERT_SCHEMA_VERSION: &str = "kamacite.vein-proof-cert-receipt.v1";
+pub const VEIN_PROOF_CERT_VALENCE_SCHEMA_VERSION: &str = "kamacite.vein-proof-cert-valence.v1";
+pub const VEIN_PROOF_CERT_JSON_PROJECTION: &str = "kamacite.vein-proof-cert-receipt.v1.compat-json";
 pub const VEIN_RECORDED_ONLY_ROLE: &str = "recorded-only";
 pub const VEIN_BOUNDARY_ROLE: &str = "boundary";
 pub const VEIN_NICKEL_LANGUAGE: &str = "nickel";
+pub const VEIN_LEAN_LANGUAGE: &str = "lean4";
+const VEIN_LEAN_LANGUAGE_ALIAS: &str = "lean";
 pub const VEIN_STRUCTURAL_NON_CLAIM: &str =
     "structural similarity or mechanical extraction does not prove general semantic equivalence";
 pub const VEIN_NICKEL_EQUIVALENCE_NON_CLAIMS: &[&str] = &[
@@ -45,12 +50,35 @@ pub const VEIN_NICKEL_EQUIVALENCE_NON_CLAIMS: &[&str] = &[
     "source envelopes bind only the named top-level files, not their import closure",
     "not Nickel evaluator correctness",
 ];
+pub const VEIN_PROOF_CERT_REQUIRED_NON_CLAIMS: &[&str] = &[
+    "not verifier soundness",
+    "not release eligibility",
+    "not downstream correctness",
+];
+pub const VEIN_PROOF_CERT_NON_CLAIMS: &[&str] = &[
+    "not verifier soundness",
+    "not release eligibility",
+    "not downstream correctness",
+    "Lean 4 equivalence covers only the modeled pure slice in EquivCerts.lean",
+];
+
+const VEIN_PROOF_CERT_FORBIDDEN_CLAIM_FRAGMENTS: &[&str] = &[
+    "proves verifier soundness",
+    "proves release eligibility",
+    "proves downstream correctness",
+    "proves octet acceptance",
+    "proves mantle release",
+    "proves cairn readiness",
+    "proves general semantic equivalence",
+];
 
 const VEIN_AUDIT_ROOT_LABEL: &str = "kamacite-vein-audit-v1";
 const VEIN_VALENCE_ROOT_LABEL: &str = "kamacite-vein-valence-v1";
 const VEIN_SOURCE_SCOPE_ROOT_LABEL: &str = "kamacite-vein-source-scope-v1";
 const VEIN_FINDINGS_ROOT_LABEL: &str = "kamacite-vein-findings-v1";
 const VEIN_NICKEL_EQUIVALENCE_ROOT_LABEL: &str = "kamacite-vein-nickel-equivalence-v1";
+const VEIN_PROOF_CERT_ROOT_LABEL: &str = "kamacite-vein-proof-cert-receipt-v1";
+const VEIN_PROOF_CERT_VALENCE_ROOT_LABEL: &str = "kamacite-vein-proof-cert-valence-v1";
 const MAX_JACCARD_MILLIS: u32 = 1000;
 const NICKEL_ROOT_ARITY: usize = 2;
 
@@ -60,6 +88,11 @@ const REQUIREMENT_FINDINGS: &str = "kamacite.vein_audit.findings";
 const REQUIREMENT_EXTRACTIONS: &str = "kamacite.vein_audit.extractions";
 const REQUIREMENT_VALENCE: &str = "kamacite.vein_audit.valence_export";
 const REQUIREMENT_NICKEL_EQUIVALENCE: &str = "kamacite.vein_audit.nickel_equivalence";
+const REQUIREMENT_PROOF_CERT_PROFILE: &str = "kamacite.vein_proof_cert.profile";
+const REQUIREMENT_PROOF_CERT_SOUNDNESS: &str = "kamacite.vein_proof_cert.soundness";
+const REQUIREMENT_PROOF_CERT_IDENTITY: &str = "kamacite.vein_proof_cert.identity";
+const REQUIREMENT_PROOF_CERT_VALENCE: &str = "kamacite.vein_proof_cert.valence_export";
+const REQUIREMENT_PROOF_CERT_NON_CLAIMS: &str = "kamacite.vein_proof_cert.non_claims";
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -181,6 +214,115 @@ pub struct NickelEquivalenceReceipt {
     pub non_claims: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LeanProofSoundnessAudit {
+    pub sorry_count: u64,
+    pub custom_axiom_count: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VeinProofCertInput {
+    pub schema_version: String,
+    pub shared_crate_name: String,
+    pub cert_envelope: VeinSourceEnvelope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_source: Option<String>,
+    pub lean_version: String,
+    pub sorry_count: u64,
+    pub custom_axiom_count: u64,
+    pub consolidated_classes: u64,
+    pub lean_verified_members: u64,
+    pub rewritten_functions: u64,
+    pub inlined_wrappers: u64,
+    pub adopted_drift_functions: u64,
+    pub emitted_witness_tests: u64,
+    #[serde(default)]
+    pub drift_witness_digests: Vec<Blake3Hex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_nickel_verified: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_nickel_drifted: Option<u64>,
+    pub non_claims: Vec<String>,
+    #[serde(default)]
+    pub semantic_claims: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename = "kamacite-vein-proof-cert-valence-v1")]
+pub struct VeinProofCertValenceProjection {
+    pub schema_version: String,
+    pub receipt_identity: WireIdentity,
+    pub shared_crate_name: String,
+    pub verification_role: String,
+    pub cert_source_identity: WireIdentity,
+    pub cert_byte_len: u64,
+    pub lean_version: String,
+    pub sorry_count: u64,
+    pub custom_axiom_count: u64,
+    pub consolidated_classes: u64,
+    pub lean_verified_members: u64,
+    pub rewritten_functions: u64,
+    pub inlined_wrappers: u64,
+    pub adopted_drift_functions: u64,
+    pub emitted_witness_tests: u64,
+    pub drift_witness_count: u64,
+    pub rust_nickel_verified: Option<u64>,
+    pub rust_nickel_drifted: Option<u64>,
+    pub non_claims: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct VeinProofCertJsonProjection {
+    pub schema_version: String,
+    pub compatibility_projection: String,
+    pub canonical_identity_owner: String,
+    pub receipt_identity: WireIdentity,
+    pub shared_crate_name: String,
+    pub cert_envelope: VeinSourceEnvelope,
+    pub lean_version: String,
+    pub sorry_count: u64,
+    pub custom_axiom_count: u64,
+    pub consolidated_classes: u64,
+    pub lean_verified_members: u64,
+    pub rewritten_functions: u64,
+    pub inlined_wrappers: u64,
+    pub adopted_drift_functions: u64,
+    pub emitted_witness_tests: u64,
+    pub drift_witness_digests: Vec<Blake3Hex>,
+    pub rust_nickel_verified: Option<u64>,
+    pub rust_nickel_drifted: Option<u64>,
+    pub non_claims: Vec<String>,
+    pub valence_projection: VeinProofCertValenceProjection,
+    pub valence_projection_identity: WireIdentity,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct VeinProofCertReceipt {
+    pub schema_version: String,
+    pub canonical_codec: String,
+    pub receipt_identity: WireIdentity,
+    /// Canonical packed Preserves receipt bytes; `receipt_identity` hashes them.
+    pub preserves_bytes: Vec<u8>,
+    pub shared_crate_name: String,
+    pub cert_envelope: VeinSourceEnvelope,
+    pub lean_version: String,
+    pub sorry_count: u64,
+    pub custom_axiom_count: u64,
+    pub consolidated_classes: u64,
+    pub lean_verified_members: u64,
+    pub rewritten_functions: u64,
+    pub inlined_wrappers: u64,
+    pub adopted_drift_functions: u64,
+    pub emitted_witness_tests: u64,
+    pub drift_witness_digests: Vec<Blake3Hex>,
+    pub rust_nickel_verified: Option<u64>,
+    pub rust_nickel_drifted: Option<u64>,
+    pub non_claims: Vec<String>,
+    pub valence_projection: VeinProofCertValenceProjection,
+    pub valence_projection_identity: WireIdentity,
+}
+
 #[derive(Serialize)]
 #[serde(rename = "kamacite-vein-source-scope-v1")]
 struct VeinSourceScope<'a> {
@@ -218,6 +360,27 @@ struct NickelEquivalenceReceiptBody<'a> {
     after_envelope: &'a VeinSourceEnvelope,
     before_value_identity: &'a WireIdentity,
     after_value_identity: &'a WireIdentity,
+    non_claims: &'a [String],
+}
+
+#[derive(Serialize)]
+#[serde(rename = "kamacite-vein-proof-cert-receipt-v1")]
+struct VeinProofCertReceiptBody<'a> {
+    schema_version: &'a str,
+    shared_crate_name: &'a str,
+    cert_envelope: &'a VeinSourceEnvelope,
+    lean_version: &'a str,
+    sorry_count: u64,
+    custom_axiom_count: u64,
+    consolidated_classes: u64,
+    lean_verified_members: u64,
+    rewritten_functions: u64,
+    inlined_wrappers: u64,
+    adopted_drift_functions: u64,
+    emitted_witness_tests: u64,
+    drift_witness_digests: &'a [Blake3Hex],
+    rust_nickel_verified: Option<u64>,
+    rust_nickel_drifted: Option<u64>,
     non_claims: &'a [String],
 }
 
@@ -721,6 +884,458 @@ fn encode_preserves<T: Serialize>(
     })
 }
 
+/// Returns the canonical set of mandatory non-claims for a Vein proof
+/// certificate receipt.
+#[must_use]
+pub fn default_vein_proof_cert_non_claims() -> Vec<String> {
+    VEIN_PROOF_CERT_NON_CLAIMS
+        .iter()
+        .map(|claim| (*claim).to_string())
+        .collect()
+}
+
+/// Pure Lean 4 soundness scanner for `EquivCerts.lean` bundles.
+/// Counts `sorry`/`admit`/`sorryAx` placeholders and custom `axiom`
+/// declarations outside line comments (`--`), nested block comments
+/// (`/- ... -/`), string literals, and character literals.
+#[must_use]
+pub fn audit_lean_proof_source(source: &str) -> LeanProofSoundnessAudit {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut index = 0usize;
+    let mut block_comment_depth = 0usize;
+    let mut audit = LeanProofSoundnessAudit::default();
+
+    for _ in 0..len {
+        if index >= len {
+            break;
+        }
+        let next_index = index.saturating_add(1);
+        let current = bytes.get(index).copied();
+        let peek = bytes.get(next_index).copied();
+
+        if block_comment_depth > 0 {
+            if current == Some(b'/') && peek == Some(b'-') {
+                block_comment_depth = block_comment_depth.saturating_add(1);
+                index = index.saturating_add(2);
+            } else if current == Some(b'-') && peek == Some(b'/') {
+                block_comment_depth = block_comment_depth.saturating_sub(1);
+                index = index.saturating_add(2);
+            } else {
+                index = next_index;
+            }
+            continue;
+        }
+
+        if current == Some(b'-') && peek == Some(b'-') {
+            index = skip_line_comment(bytes, index);
+            continue;
+        }
+        if current == Some(b'/') && peek == Some(b'-') {
+            block_comment_depth = 1;
+            index = index.saturating_add(2);
+            continue;
+        }
+        if current == Some(b'"') {
+            index = skip_string_literal(bytes, index);
+            continue;
+        }
+        if current == Some(b'\'') {
+            index = skip_char_literal(bytes, index);
+            continue;
+        }
+        let Some(byte) = current else {
+            break;
+        };
+        if is_lean_ident_start(byte) {
+            let end = scan_lean_ident_end(bytes, index);
+            match source.get(index..end) {
+                Some("sorry" | "sorryAx" | "admit") => {
+                    audit.sorry_count = audit.sorry_count.saturating_add(1);
+                }
+                Some("axiom") => {
+                    audit.custom_axiom_count = audit.custom_axiom_count.saturating_add(1);
+                }
+                _ => {}
+            }
+            index = end;
+            continue;
+        }
+        index = next_index;
+    }
+
+    audit
+}
+
+/// Validates a Vein proof-carrying consolidation certificate and binds its
+/// `EquivCerts.lean` envelope, Lean 4 toolchain version, consolidation counts,
+/// drift witness digests, optional Rust <-> Nickel verdicts, and mandatory
+/// non-claims into a canonical Preserves receipt plus a boundary-role Valence
+/// Evidence IR projection. Fails closed if `sorry_count != 0`,
+/// `custom_axiom_count != 0`, source bytes mismatch, mandatory non-claims are
+/// missing, or forbidden overclaim fragments appear.
+pub fn validate_vein_proof_cert(
+    input: &VeinProofCertInput,
+) -> Result<VeinProofCertReceipt, Vec<Diagnostic>> {
+    let mut diagnostics = DiagnosticSink::default();
+    if input.schema_version != VEIN_PROOF_CERT_SCHEMA_VERSION {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticCode::UnsupportedSchemaVersion,
+            REQUIREMENT_PROOF_CERT_PROFILE,
+            "vein.proof_cert.schema_version",
+            "Vein proof certificate schema version is unsupported",
+        ));
+    }
+    if input.shared_crate_name.trim().is_empty() {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticCode::IncompleteMetadata,
+            REQUIREMENT_PROOF_CERT_PROFILE,
+            "vein.proof_cert.shared_crate_name",
+            "Vein proof certificate must name its shared crate",
+        ));
+    }
+    if input.lean_version.trim().is_empty() {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticCode::IncompleteMetadata,
+            REQUIREMENT_PROOF_CERT_PROFILE,
+            "vein.proof_cert.lean_version",
+            "Vein proof certificate must name the Lean 4 toolchain version",
+        ));
+    }
+    diagnostics.validate_envelope(&input.cert_envelope, "vein.proof_cert.cert_envelope");
+    if !matches!(
+        input.cert_envelope.language.as_str(),
+        VEIN_LEAN_LANGUAGE | VEIN_LEAN_LANGUAGE_ALIAS
+    ) {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticCode::UnsupportedArtifactClass,
+            REQUIREMENT_PROOF_CERT_IDENTITY,
+            "vein.proof_cert.cert_envelope",
+            "Vein proof certificate source envelope must declare lean4 or lean language",
+        ));
+    }
+    validate_proof_cert_soundness(&mut diagnostics, input);
+    validate_proof_cert_non_claims(&mut diagnostics, input);
+    if !diagnostics.is_empty() {
+        return Err(diagnostics.into_sorted());
+    }
+    build_proof_cert_receipt(input).map_err(|diagnostic| vec![diagnostic])
+}
+
+/// Projects a validated Vein proof certificate receipt into its explicit
+/// JSON compatibility projection referencing the canonical Preserves codec.
+#[must_use]
+pub fn vein_proof_cert_json_projection(
+    receipt: &VeinProofCertReceipt,
+) -> VeinProofCertJsonProjection {
+    VeinProofCertJsonProjection {
+        schema_version: receipt.schema_version.clone(),
+        compatibility_projection: VEIN_PROOF_CERT_JSON_PROJECTION.to_string(),
+        canonical_identity_owner: PRESERVES_CANONICAL_CODEC.to_string(),
+        receipt_identity: receipt.receipt_identity.clone(),
+        shared_crate_name: receipt.shared_crate_name.clone(),
+        cert_envelope: receipt.cert_envelope.clone(),
+        lean_version: receipt.lean_version.clone(),
+        sorry_count: receipt.sorry_count,
+        custom_axiom_count: receipt.custom_axiom_count,
+        consolidated_classes: receipt.consolidated_classes,
+        lean_verified_members: receipt.lean_verified_members,
+        rewritten_functions: receipt.rewritten_functions,
+        inlined_wrappers: receipt.inlined_wrappers,
+        adopted_drift_functions: receipt.adopted_drift_functions,
+        emitted_witness_tests: receipt.emitted_witness_tests,
+        drift_witness_digests: receipt.drift_witness_digests.clone(),
+        rust_nickel_verified: receipt.rust_nickel_verified,
+        rust_nickel_drifted: receipt.rust_nickel_drifted,
+        non_claims: receipt.non_claims.clone(),
+        valence_projection: receipt.valence_projection.clone(),
+        valence_projection_identity: receipt.valence_projection_identity.clone(),
+    }
+}
+
+fn validate_proof_cert_soundness(diagnostics: &mut DiagnosticSink, input: &VeinProofCertInput) {
+    if input.sorry_count > 0 {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagnosticCode::UnsupportedClaim,
+                REQUIREMENT_PROOF_CERT_SOUNDNESS,
+                "vein.proof_cert.soundness.sorry_count",
+                "Vein proof certificate must have zero sorry placeholders",
+            )
+            .with_detail("sorry_count", input.sorry_count.to_string()),
+        );
+    }
+    if input.custom_axiom_count > 0 {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagnosticCode::UnsupportedClaim,
+                REQUIREMENT_PROOF_CERT_SOUNDNESS,
+                "vein.proof_cert.soundness.custom_axiom_count",
+                "Vein proof certificate must have zero custom axioms",
+            )
+            .with_detail("custom_axiom_count", input.custom_axiom_count.to_string()),
+        );
+    }
+    let Some(source) = input.cert_source.as_deref() else {
+        return;
+    };
+    let expected_identity = compute_identity(IdentityDomain::Source, source.as_bytes());
+    let expected_len = u64::try_from(source.len());
+    if input.cert_envelope.source_identity != expected_identity
+        || expected_len != Ok(input.cert_envelope.byte_len)
+    {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticCode::SourceHashMismatch,
+            REQUIREMENT_PROOF_CERT_IDENTITY,
+            "vein.proof_cert.cert_envelope",
+            "EquivCerts.lean source envelope does not match supplied certificate bytes",
+        ));
+    }
+    let audited = audit_lean_proof_source(source);
+    if audited.sorry_count > 0 {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagnosticCode::UnsupportedClaim,
+                REQUIREMENT_PROOF_CERT_SOUNDNESS,
+                "vein.proof_cert.soundness.sorry_count",
+                "EquivCerts.lean contains sorry/admit and cannot be admitted as a sound proof certificate",
+            )
+            .with_detail("observed_sorry_count", audited.sorry_count.to_string()),
+        );
+    }
+    if audited.custom_axiom_count > 0 {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagnosticCode::UnsupportedClaim,
+                REQUIREMENT_PROOF_CERT_SOUNDNESS,
+                "vein.proof_cert.soundness.custom_axiom_count",
+                "EquivCerts.lean declares custom axiom(s) and cannot be admitted as a sound proof certificate",
+            )
+            .with_detail(
+                "observed_custom_axiom_count",
+                audited.custom_axiom_count.to_string(),
+            ),
+        );
+    }
+}
+
+fn validate_proof_cert_non_claims(diagnostics: &mut DiagnosticSink, input: &VeinProofCertInput) {
+    let non_claims = input.non_claims.as_slice();
+    if non_claims.is_empty() || non_claims.iter().any(|claim| claim.trim().is_empty()) {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticCode::MissingNonClaim,
+            REQUIREMENT_PROOF_CERT_NON_CLAIMS,
+            "vein.proof_cert.non_claims",
+            "Vein proof certificate must carry explicit non-empty non-claims",
+        ));
+    }
+    for required in VEIN_PROOF_CERT_REQUIRED_NON_CLAIMS {
+        if !non_claims.iter().any(|claim| claim == required) {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagnosticCode::MissingNonClaim,
+                    REQUIREMENT_PROOF_CERT_NON_CLAIMS,
+                    "vein.proof_cert.non_claims",
+                    "Vein proof certificate must preserve mandatory proof-evidence non-claims",
+                )
+                .with_detail("missing", *required),
+            );
+        }
+    }
+    validate_proof_cert_forbidden_claims(
+        diagnostics,
+        &input.semantic_claims,
+        "vein.proof_cert.semantic_claims",
+    );
+    validate_proof_cert_forbidden_claims(
+        diagnostics,
+        &input.non_claims,
+        "vein.proof_cert.non_claims",
+    );
+}
+
+fn validate_proof_cert_forbidden_claims(
+    diagnostics: &mut DiagnosticSink,
+    claims: &[String],
+    field: &str,
+) {
+    let joined = claims.join(" ").to_ascii_lowercase();
+    for forbidden in VEIN_PROOF_CERT_FORBIDDEN_CLAIM_FRAGMENTS {
+        if joined.contains(forbidden) {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagnosticCode::SemanticOverclaim,
+                    REQUIREMENT_PROOF_CERT_NON_CLAIMS,
+                    field,
+                    "Vein proof certificate contains a forbidden downstream or soundness overclaim",
+                )
+                .with_detail("claim", *forbidden),
+            );
+        }
+    }
+}
+
+fn build_proof_cert_receipt(
+    input: &VeinProofCertInput,
+) -> Result<VeinProofCertReceipt, Diagnostic> {
+    let drift_witness_digests = input
+        .drift_witness_digests
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let non_claims = canonical_non_claims(&input.non_claims, VEIN_PROOF_CERT_NON_CLAIMS);
+    let body = VeinProofCertReceiptBody {
+        schema_version: VEIN_PROOF_CERT_SCHEMA_VERSION,
+        shared_crate_name: &input.shared_crate_name,
+        cert_envelope: &input.cert_envelope,
+        lean_version: &input.lean_version,
+        sorry_count: input.sorry_count,
+        custom_axiom_count: input.custom_axiom_count,
+        consolidated_classes: input.consolidated_classes,
+        lean_verified_members: input.lean_verified_members,
+        rewritten_functions: input.rewritten_functions,
+        inlined_wrappers: input.inlined_wrappers,
+        adopted_drift_functions: input.adopted_drift_functions,
+        emitted_witness_tests: input.emitted_witness_tests,
+        drift_witness_digests: &drift_witness_digests,
+        rust_nickel_verified: input.rust_nickel_verified,
+        rust_nickel_drifted: input.rust_nickel_drifted,
+        non_claims: &non_claims,
+    };
+    let preserves_bytes = encode_preserves(
+        &body,
+        PreservesEncodeSpec {
+            schema_version: VEIN_PROOF_CERT_SCHEMA_VERSION,
+            root_label: VEIN_PROOF_CERT_ROOT_LABEL,
+            requirement: REQUIREMENT_PROOF_CERT_IDENTITY,
+        },
+    )?;
+    let receipt_identity = compute_identity(IdentityDomain::Receipt, &preserves_bytes);
+    let valence_projection = VeinProofCertValenceProjection {
+        schema_version: VEIN_PROOF_CERT_VALENCE_SCHEMA_VERSION.to_string(),
+        receipt_identity: receipt_identity.clone(),
+        shared_crate_name: input.shared_crate_name.clone(),
+        verification_role: VEIN_BOUNDARY_ROLE.to_string(),
+        cert_source_identity: input.cert_envelope.source_identity.clone(),
+        cert_byte_len: input.cert_envelope.byte_len,
+        lean_version: input.lean_version.clone(),
+        sorry_count: input.sorry_count,
+        custom_axiom_count: input.custom_axiom_count,
+        consolidated_classes: input.consolidated_classes,
+        lean_verified_members: input.lean_verified_members,
+        rewritten_functions: input.rewritten_functions,
+        inlined_wrappers: input.inlined_wrappers,
+        adopted_drift_functions: input.adopted_drift_functions,
+        emitted_witness_tests: input.emitted_witness_tests,
+        drift_witness_count: to_u64_count(drift_witness_digests.len())?,
+        rust_nickel_verified: input.rust_nickel_verified,
+        rust_nickel_drifted: input.rust_nickel_drifted,
+        non_claims: non_claims.clone(),
+    };
+    let valence_projection_identity = compute_identity(
+        IdentityDomain::Projection,
+        &encode_preserves(
+            &valence_projection,
+            PreservesEncodeSpec {
+                schema_version: VEIN_PROOF_CERT_VALENCE_SCHEMA_VERSION,
+                root_label: VEIN_PROOF_CERT_VALENCE_ROOT_LABEL,
+                requirement: REQUIREMENT_PROOF_CERT_VALENCE,
+            },
+        )?,
+    );
+    Ok(VeinProofCertReceipt {
+        schema_version: VEIN_PROOF_CERT_SCHEMA_VERSION.to_string(),
+        canonical_codec: PRESERVES_CANONICAL_CODEC.to_string(),
+        receipt_identity,
+        preserves_bytes,
+        shared_crate_name: input.shared_crate_name.clone(),
+        cert_envelope: input.cert_envelope.clone(),
+        lean_version: input.lean_version.clone(),
+        sorry_count: input.sorry_count,
+        custom_axiom_count: input.custom_axiom_count,
+        consolidated_classes: input.consolidated_classes,
+        lean_verified_members: input.lean_verified_members,
+        rewritten_functions: input.rewritten_functions,
+        inlined_wrappers: input.inlined_wrappers,
+        adopted_drift_functions: input.adopted_drift_functions,
+        emitted_witness_tests: input.emitted_witness_tests,
+        drift_witness_digests,
+        rust_nickel_verified: input.rust_nickel_verified,
+        rust_nickel_drifted: input.rust_nickel_drifted,
+        non_claims,
+        valence_projection,
+        valence_projection_identity,
+    })
+}
+
+const fn is_lean_ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80
+}
+
+const fn is_lean_ident_continue(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'\'' || byte >= 0x80
+}
+
+fn skip_line_comment(bytes: &[u8], start: usize) -> usize {
+    let mut cursor = start.saturating_add(2);
+    for _ in start..bytes.len() {
+        let Some(&byte) = bytes.get(cursor) else {
+            return bytes.len();
+        };
+        cursor = cursor.saturating_add(1);
+        if byte == b'\n' {
+            return cursor;
+        }
+    }
+    cursor
+}
+
+fn skip_string_literal(bytes: &[u8], start: usize) -> usize {
+    let mut cursor = start.saturating_add(1);
+    let mut escaped = false;
+    for _ in start..bytes.len() {
+        let Some(&byte) = bytes.get(cursor) else {
+            return bytes.len();
+        };
+        cursor = cursor.saturating_add(1);
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if byte == b'"' {
+            return cursor;
+        }
+    }
+    cursor
+}
+
+fn skip_char_literal(bytes: &[u8], start: usize) -> usize {
+    let next = start.saturating_add(1);
+    if bytes.get(next) == Some(&b'\\') && bytes.get(start.saturating_add(3)) == Some(&b'\'') {
+        return start.saturating_add(4);
+    }
+    if bytes.get(start.saturating_add(2)) == Some(&b'\'') {
+        return start.saturating_add(3);
+    }
+    next
+}
+
+fn scan_lean_ident_end(bytes: &[u8], start: usize) -> usize {
+    let mut cursor = start.saturating_add(1);
+    for _ in start..bytes.len() {
+        let Some(&byte) = bytes.get(cursor) else {
+            return bytes.len();
+        };
+        if !is_lean_ident_continue(byte) {
+            return cursor;
+        }
+        cursor = cursor.saturating_add(1);
+    }
+    cursor
+}
+
 fn to_u64_count(entry_count: usize) -> Result<u64, Diagnostic> {
     u64::try_from(entry_count).map_err(|_| {
         Diagnostic::new(
@@ -735,7 +1350,6 @@ fn to_u64_count(entry_count: usize) -> Result<u64, Diagnostic> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::PRESERVES_CANONICAL_CODEC;
     use crate::nickel_preserves::nickel_json_to_preserves;
 
     const PROFILE_BYTES: &[u8] =
@@ -1052,5 +1666,279 @@ mod tests {
                 .iter()
                 .any(|diagnostic| diagnostic.code == DiagnosticCode::MissingNonClaim)
         );
+    }
+
+    const VALID_EQUIV_CERTS_LEAN: &str = r#"-- Generated by vein Wave 22/23: 0 sorry, 0 axiom
+/- Nested block comment: /- sorry axiom -/ safe -/
+def banner : String := "no sorry or axiom in proofs"
+def canonicalHexLen (n : Nat) : Bool := n == 64
+theorem equiv_digest_core (n : Nat) : canonicalHexLen n = (n == 64) := by
+  rfl
+#print axioms equiv_digest_core
+"#;
+
+    const SORRY_EQUIV_CERTS_LEAN: &str = r#"theorem equiv_digest_core (n : Nat) : n = n := by
+  sorry
+"#;
+
+    const AXIOM_EQUIV_CERTS_LEAN: &str = r#"axiom trust_me_equiv : ∀ n : Nat, n = n + 1
+theorem equiv_digest_core (n : Nat) : n = n + 1 := trust_me_equiv n
+"#;
+
+    fn valid_proof_cert_input() -> VeinProofCertInput {
+        let cert_envelope = envelope(EnvelopeFixture {
+            path: "crates/digest-core/proofs/EquivCerts.lean",
+            language: VEIN_LEAN_LANGUAGE,
+            bytes: VALID_EQUIV_CERTS_LEAN.as_bytes(),
+        });
+        let witness_a = Blake3Hex::from_bytes(
+            b"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+        );
+        let witness_b = Blake3Hex::from_bytes(b"0000000000000000000000000000000000000000");
+        VeinProofCertInput {
+            schema_version: VEIN_PROOF_CERT_SCHEMA_VERSION.to_string(),
+            shared_crate_name: "digest-core".to_string(),
+            cert_envelope,
+            cert_source: Some(VALID_EQUIV_CERTS_LEAN.to_string()),
+            lean_version: "Lean (version 4.16.0, x86_64-unknown-linux-gnu)".to_string(),
+            sorry_count: 0,
+            custom_axiom_count: 0,
+            consolidated_classes: 2,
+            lean_verified_members: 4,
+            rewritten_functions: 6,
+            inlined_wrappers: 2,
+            adopted_drift_functions: 1,
+            emitted_witness_tests: 1,
+            drift_witness_digests: vec![witness_a, witness_b],
+            rust_nickel_verified: Some(3),
+            rust_nickel_drifted: Some(0),
+            non_claims: default_vein_proof_cert_non_claims(),
+            semantic_claims: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn accepts_valid_proof_cert_with_deterministic_preserves_json_and_valence_projection() {
+        let audit = audit_lean_proof_source(VALID_EQUIV_CERTS_LEAN);
+        assert_eq!(audit.sorry_count, 0);
+        assert_eq!(audit.custom_axiom_count, 0);
+
+        let input = valid_proof_cert_input();
+        let first = validate_vein_proof_cert(&input);
+        assert!(first.is_ok(), "{first:?}");
+        let Ok(first) = first else {
+            return;
+        };
+        assert_eq!(first.schema_version, VEIN_PROOF_CERT_SCHEMA_VERSION);
+        assert_eq!(first.canonical_codec, PRESERVES_CANONICAL_CODEC);
+        assert_eq!(first.receipt_identity.domain, IdentityDomain::Receipt);
+        assert_eq!(
+            first.receipt_identity,
+            compute_identity(IdentityDomain::Receipt, &first.preserves_bytes)
+        );
+        assert!(
+            canonicalize_preserves(
+                &first.preserves_bytes,
+                PreservesSyntax::Packed,
+                PreservesSchema {
+                    schema_version: VEIN_PROOF_CERT_SCHEMA_VERSION,
+                    root_label: VEIN_PROOF_CERT_ROOT_LABEL,
+                },
+                PreservesLimits::default(),
+            )
+            .is_ok()
+        );
+
+        assert_eq!(first.shared_crate_name, "digest-core");
+        assert_eq!(first.sorry_count, 0);
+        assert_eq!(first.custom_axiom_count, 0);
+        assert_eq!(first.consolidated_classes, 2);
+        assert_eq!(first.lean_verified_members, 4);
+        assert_eq!(first.rewritten_functions, 6);
+        assert_eq!(first.inlined_wrappers, 2);
+        assert_eq!(first.adopted_drift_functions, 1);
+        assert_eq!(first.emitted_witness_tests, 1);
+        assert_eq!(first.drift_witness_digests.len(), 2);
+        assert_eq!(first.rust_nickel_verified, Some(3));
+        assert_eq!(first.rust_nickel_drifted, Some(0));
+
+        for non_claim in VEIN_PROOF_CERT_NON_CLAIMS {
+            assert!(first.non_claims.contains(&(*non_claim).to_string()));
+        }
+
+        let valence = &first.valence_projection;
+        assert_eq!(
+            valence.schema_version,
+            VEIN_PROOF_CERT_VALENCE_SCHEMA_VERSION
+        );
+        assert_eq!(valence.verification_role, VEIN_BOUNDARY_ROLE);
+        assert_eq!(valence.receipt_identity, first.receipt_identity);
+        assert_eq!(
+            valence.cert_source_identity,
+            first.cert_envelope.source_identity
+        );
+        assert_eq!(valence.cert_byte_len, first.cert_envelope.byte_len);
+        assert_eq!(valence.drift_witness_count, 2);
+        assert_eq!(
+            first.valence_projection_identity.domain,
+            IdentityDomain::Projection
+        );
+
+        let json_proj = vein_proof_cert_json_projection(&first);
+        assert_eq!(
+            json_proj.compatibility_projection,
+            VEIN_PROOF_CERT_JSON_PROJECTION
+        );
+        assert_eq!(
+            json_proj.canonical_identity_owner,
+            PRESERVES_CANONICAL_CODEC
+        );
+        assert_eq!(json_proj.receipt_identity, first.receipt_identity);
+        assert_eq!(json_proj.valence_projection, first.valence_projection);
+
+        let mut reordered = input;
+        reordered.drift_witness_digests.reverse();
+        reordered.non_claims.reverse();
+        assert_eq!(validate_vein_proof_cert(&reordered), Ok(first));
+    }
+
+    #[test]
+    fn rejects_sorry_in_equiv_certs_source_and_declared_count() {
+        let mut from_source = valid_proof_cert_input();
+        from_source.cert_envelope = envelope(EnvelopeFixture {
+            path: "crates/digest-core/proofs/EquivCerts.lean",
+            language: VEIN_LEAN_LANGUAGE,
+            bytes: SORRY_EQUIV_CERTS_LEAN.as_bytes(),
+        });
+        from_source.cert_source = Some(SORRY_EQUIV_CERTS_LEAN.to_string());
+        from_source.sorry_count = 0;
+        let diagnostics = validate_vein_proof_cert(&from_source)
+            .err()
+            .unwrap_or_default();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == DiagnosticCode::UnsupportedClaim
+                    && diagnostic.requirement_id == REQUIREMENT_PROOF_CERT_SOUNDNESS
+                    && diagnostic.field == "vein.proof_cert.soundness.sorry_count"
+            }),
+            "{diagnostics:?}"
+        );
+
+        let mut declared = valid_proof_cert_input();
+        declared.cert_source = None;
+        declared.sorry_count = 1;
+        let diagnostics = validate_vein_proof_cert(&declared)
+            .err()
+            .unwrap_or_default();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == DiagnosticCode::UnsupportedClaim
+                    && diagnostic.field == "vein.proof_cert.soundness.sorry_count"
+            }),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_custom_axiom_in_equiv_certs_source_and_declared_count() {
+        let mut from_source = valid_proof_cert_input();
+        from_source.cert_envelope = envelope(EnvelopeFixture {
+            path: "crates/digest-core/proofs/EquivCerts.lean",
+            language: VEIN_LEAN_LANGUAGE,
+            bytes: AXIOM_EQUIV_CERTS_LEAN.as_bytes(),
+        });
+        from_source.cert_source = Some(AXIOM_EQUIV_CERTS_LEAN.to_string());
+        from_source.custom_axiom_count = 0;
+        let diagnostics = validate_vein_proof_cert(&from_source)
+            .err()
+            .unwrap_or_default();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == DiagnosticCode::UnsupportedClaim
+                    && diagnostic.requirement_id == REQUIREMENT_PROOF_CERT_SOUNDNESS
+                    && diagnostic.field == "vein.proof_cert.soundness.custom_axiom_count"
+            }),
+            "{diagnostics:?}"
+        );
+
+        let mut declared = valid_proof_cert_input();
+        declared.cert_source = None;
+        declared.custom_axiom_count = 2;
+        let diagnostics = validate_vein_proof_cert(&declared)
+            .err()
+            .unwrap_or_default();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == DiagnosticCode::UnsupportedClaim
+                    && diagnostic.field == "vein.proof_cert.soundness.custom_axiom_count"
+            }),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_forbidden_overclaims_and_missing_mandatory_non_claims() {
+        let mut overclaim = valid_proof_cert_input();
+        overclaim.semantic_claims = vec!["this certificate proves verifier soundness".to_string()];
+        let diagnostics = validate_vein_proof_cert(&overclaim)
+            .err()
+            .unwrap_or_default();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == DiagnosticCode::SemanticOverclaim
+                    && diagnostic.field == "vein.proof_cert.semantic_claims"
+            }),
+            "{diagnostics:?}"
+        );
+
+        let mut smuggled = valid_proof_cert_input();
+        smuggled
+            .non_claims
+            .push("proves release eligibility".to_string());
+        let diagnostics = validate_vein_proof_cert(&smuggled)
+            .err()
+            .unwrap_or_default();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == DiagnosticCode::SemanticOverclaim
+                    && diagnostic.field == "vein.proof_cert.non_claims"
+            }),
+            "{diagnostics:?}"
+        );
+
+        let mut missing_non_claim = valid_proof_cert_input();
+        missing_non_claim
+            .non_claims
+            .retain(|claim| claim != "not downstream correctness");
+        let diagnostics = validate_vein_proof_cert(&missing_non_claim)
+            .err()
+            .unwrap_or_default();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == DiagnosticCode::MissingNonClaim
+                    && diagnostic.requirement_id == REQUIREMENT_PROOF_CERT_NON_CLAIMS
+            }),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_mismatched_cert_source_envelope_and_bad_metadata() {
+        let mut input = valid_proof_cert_input();
+        input.cert_source = Some("theorem altered : True := trivial\n".to_string());
+        input.shared_crate_name.clear();
+        input.lean_version.clear();
+        input.cert_envelope.language = "rust".to_string();
+        let diagnostics = validate_vein_proof_cert(&input).err().unwrap_or_default();
+        for code in [
+            DiagnosticCode::SourceHashMismatch,
+            DiagnosticCode::IncompleteMetadata,
+            DiagnosticCode::UnsupportedArtifactClass,
+        ] {
+            assert!(
+                diagnostics.iter().any(|diagnostic| diagnostic.code == code),
+                "missing {code:?} in {diagnostics:?}"
+            );
+        }
     }
 }

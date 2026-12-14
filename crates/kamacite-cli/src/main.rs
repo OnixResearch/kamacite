@@ -207,6 +207,7 @@ enum Command {
     MigratePreserves(MigratePreservesArgs),
     Docs(DocsArgs),
     ValidateVeinAudit(vein_commands::AuditArgs),
+    ValidateVeinProofCert(vein_commands::ProofCertArgs),
     VerifyNickelEquivalence(vein_commands::NickelEquivalenceArgs),
     Help,
 }
@@ -963,6 +964,7 @@ fn run() -> CliResult<i32> {
         Command::MigratePreserves(args) => run_migrate_preserves(args),
         Command::Docs(args) => run_docs(args),
         Command::ValidateVeinAudit(args) => vein_commands::run_validate_audit(&args),
+        Command::ValidateVeinProofCert(args) => vein_commands::run_validate_proof_cert(&args),
         Command::VerifyNickelEquivalence(args) => {
             vein_commands::run_verify_nickel_equivalence(&args)
         }
@@ -992,6 +994,9 @@ fn parse_command(args: Vec<String>) -> CliResult<Command> {
         "docs" => parse_docs_args(args_iter.collect()),
         "validate-vein-audit" => {
             vein_commands::parse_audit_args(args_iter).map(Command::ValidateVeinAudit)
+        }
+        "validate-vein-proof-cert" => {
+            vein_commands::parse_proof_cert_args(args_iter).map(Command::ValidateVeinProofCert)
         }
         "verify-nickel-equivalence" => vein_commands::parse_nickel_equivalence_args(args_iter)
             .map(Command::VerifyNickelEquivalence),
@@ -4152,6 +4157,7 @@ fn print_help() {
          kamacite-validate migrate-preserves [--root PATH] [--manifest PATH] [--manifest-source PATH] [--update] [--report PATH]\n\
          kamacite-validate docs collect|check|render|run-cells|update [--root PATH] [--config PATH] [--contract PATH] [--manifest PATH] [--evaluator-command PATH] [--format FORMAT] [--profile PROFILE] [--target TARGET] [--dry-run]\n\
          kamacite-validate validate-vein-audit --input PATH [--output PATH]\n\
+         kamacite-validate validate-vein-proof-cert (--input PATH | --cert PATH --summary PATH --lean-version TEXT) [--out PATH] [--preserves-out PATH]\n\
          kamacite-validate verify-nickel-equivalence --before PATH --after PATH [--output PATH] [--evaluator-command PATH]"
     );
 }

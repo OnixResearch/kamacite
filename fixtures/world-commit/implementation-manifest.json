@@ -108,8 +108,8 @@
     },
     {
       "path": "crates/kamacite-core/src/lib.rs",
-      "source_identity": "source:78f5df51eed85ab33b13083542f7aefc43bdba0f453eecd3292b2e59ab8ce5c6",
-      "byte_length": 18394
+      "source_identity": "source:d93ea0ed20f97e4583bf35ca1160aa62ea1ebfab23ae661a170fa2aab17f0dad",
+      "byte_length": 18852
     },
     {
       "path": "crates/kamacite-core/src/nickel/sandbox.rs",

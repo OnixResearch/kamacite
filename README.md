@@ -292,6 +292,7 @@ nix run .#kamacite -- export-valence-receipt --root . --receipt fixtures/golden/
 nix run .#kamacite -- docs check --root .
 nix run .#kamacite -- docs render --root . --format markdown
 nix run .#kamacite -- validate-vein-audit --input vein-audit.json --output vein-audit.receipt.json
+nix run .#kamacite -- validate-vein-proof-cert --cert crates/shared/proofs/EquivCerts.lean --summary vein-consolidate.json --lean-version "Lean 4.16.0" --out proof-cert.receipt.json --preserves-out proof-cert.preserves
 nix run .#kamacite -- verify-nickel-equivalence --before before.ncl --after after.ncl --output equivalence.receipt.json
 nix flake check
 # Default validation is receipt-only: it binds the exact source, closed contract, evaluator profile, and complete projection bytes before fixture IO or golden trust.

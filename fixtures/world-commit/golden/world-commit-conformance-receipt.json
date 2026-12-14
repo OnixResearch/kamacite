@@ -1,9 +1,9 @@
 {
   "schema": "kamacite.world-commit-receipt-projection.v1",
-  "receipt_identity": "receipt:0701c6c6014b0bcefc9576a2b46e298b010b206847c19b4a1bf4d0bdbd296c2a",
+  "receipt_identity": "receipt:e7c54080661d13b0be619d7525d7e09059f3a20ad5cd2778d6d5c30ddcc8d73f",
   "canonical_value_identity": "canonical-value:63f1d2d914dd791247eadc516498c3cde39259eb66912fa50a5ac94be5134d94",
   "molten_world_commit_ref": "blake3:171c519d0028c48b45360f1c82889c18efa8fb765e3a8edb2a2f70d1810ef9fc",
-  "cohort_identity": "compatibility:5668ed0b6e16f0c12c8f502ed87c7819dbfef72a44617d3a06dbf00258ff2985",
+  "cohort_identity": "compatibility:d715858761d57ef33306e90bffd6647c81af645dc6f12ab73a3a37795736508a",
   "adapter_count": 3,
   "verdict": "pass",
   "checked_laws": [

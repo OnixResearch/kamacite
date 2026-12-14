@@ -7,9 +7,13 @@
     )
 )]
 
-//! Effect shell for Vein audit receipts and the Nickel equivalence oracle.
-//! Pure validation lives in `kamacite_core::validate_vein_audit` and
-//! `kamacite_core::validate_nickel_equivalence`.
+//! Effect shell for Vein audit receipts, proof-certificate receipts, and the
+//! Nickel equivalence oracle. Pure validation lives in `kamacite_core`.
+
+#[path = "receipts.rs"]
+mod receipts;
+
+pub use receipts::{ProofCertArgs, parse_proof_cert_args, run_validate_proof_cert};
 
 use super::{
     CliError, CliResult, DEFAULT_NICKEL_EVALUATOR_COMMAND, EXIT_FAILURE, EXIT_SUCCESS,
@@ -219,7 +223,11 @@ fn evaluate_nickel_source(
     Ok((envelope, artifact.packed_bytes))
 }
 
-fn write_json<T: Serialize>(value: &T, output: Option<&Path>, label: &str) -> CliResult<()> {
+pub(super) fn write_json<T: Serialize>(
+    value: &T,
+    output: Option<&Path>,
+    label: &str,
+) -> CliResult<()> {
     let mut bytes = serde_json::to_vec_pretty(value)
         .map_err(|error| CliError(format!("{label} serialization failed: {error}")))?;
     bytes.push(b'\n');
