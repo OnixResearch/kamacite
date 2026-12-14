@@ -4157,7 +4157,7 @@ fn print_help() {
          kamacite-validate migrate-preserves [--root PATH] [--manifest PATH] [--manifest-source PATH] [--update] [--report PATH]\n\
          kamacite-validate docs collect|check|render|run-cells|update [--root PATH] [--config PATH] [--contract PATH] [--manifest PATH] [--evaluator-command PATH] [--format FORMAT] [--profile PROFILE] [--target TARGET] [--dry-run]\n\
          kamacite-validate validate-vein-audit --input PATH [--output PATH]\n\
-         kamacite-validate validate-vein-proof-cert (--input PATH | --cert PATH --summary PATH --lean-version TEXT) [--out PATH] [--preserves-out PATH]\n\
+         kamacite-validate validate-vein-proof-cert (--input PATH | --cert PATH [--cert-logical-path PATH] --summary PATH --lean-version TEXT) [--out PATH] [--preserves-out PATH]\n\
          kamacite-validate verify-nickel-equivalence --before PATH --after PATH [--output PATH] [--evaluator-command PATH]"
     );
 }

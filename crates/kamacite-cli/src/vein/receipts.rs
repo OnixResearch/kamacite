@@ -20,7 +20,7 @@ use kamacite_core::{
     default_vein_proof_cert_non_claims, validate_vein_proof_cert, vein_proof_cert_json_projection,
 };
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub struct ProofCertArgs {
@@ -34,6 +34,7 @@ enum ProofCertSource {
     InputJson(PathBuf),
     CertAndSummary {
         cert: PathBuf,
+        cert_logical_path: Option<String>,
         summary: PathBuf,
         lean_version: String,
     },
@@ -87,12 +88,14 @@ struct SummaryDriftFinding {
 struct RawProofCertFlags {
     input: Option<PathBuf>,
     cert: Option<PathBuf>,
+    cert_logical_path: Option<String>,
     summary: Option<PathBuf>,
     lean_version: Option<String>,
 }
 
 struct CertSummaryPaths<'a> {
     cert_path: &'a Path,
+    cert_logical_path: Option<&'a str>,
     summary_path: &'a Path,
     lean_version: &'a str,
 }
@@ -101,6 +104,7 @@ pub fn parse_proof_cert_args(mut args: impl Iterator<Item = String>) -> CliResul
     let mut raw = RawProofCertFlags {
         input: None,
         cert: None,
+        cert_logical_path: None,
         summary: None,
         lean_version: None,
     };
@@ -110,6 +114,12 @@ pub fn parse_proof_cert_args(mut args: impl Iterator<Item = String>) -> CliResul
         match flag.as_str() {
             "--input" => raw.input = Some(next_path(&mut args, "--input")?),
             "--cert" => raw.cert = Some(next_path(&mut args, "--cert")?),
+            "--cert-logical-path" => {
+                raw.cert_logical_path = Some(validate_cert_logical_path(next_value(
+                    &mut args,
+                    "--cert-logical-path",
+                )?)?);
+            }
             "--summary" => raw.summary = Some(next_path(&mut args, "--summary")?),
             "--lean-version" => raw.lean_version = Some(next_value(&mut args, "--lean-version")?),
             "--out" | "--output" => output = Some(next_path(&mut args, flag.as_str())?),
@@ -131,9 +141,33 @@ pub fn parse_proof_cert_args(mut args: impl Iterator<Item = String>) -> CliResul
     })
 }
 
+fn validate_cert_logical_path(raw: String) -> CliResult<String> {
+    if raw.trim().is_empty() {
+        return Err(CliError(
+            "validate-vein-proof-cert --cert-logical-path must not be empty".to_string(),
+        ));
+    }
+    if raw.contains('\0') {
+        return Err(CliError(
+            "validate-vein-proof-cert --cert-logical-path must not contain NUL bytes".to_string(),
+        ));
+    }
+    let has_parent_traversal = Path::new(&raw)
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+        || raw.split(['/', '\\']).any(|segment| segment == "..");
+    if has_parent_traversal {
+        return Err(CliError(format!(
+            "validate-vein-proof-cert --cert-logical-path must not contain parent traversal segments: {raw}"
+        )));
+    }
+    Ok(raw)
+}
+
 fn resolve_proof_cert_source(raw: RawProofCertFlags) -> CliResult<ProofCertSource> {
     let has_cert_flags = [
         raw.cert.is_some(),
+        raw.cert_logical_path.is_some(),
         raw.summary.is_some(),
         raw.lean_version.is_some(),
     ]
@@ -141,7 +175,7 @@ fn resolve_proof_cert_source(raw: RawProofCertFlags) -> CliResult<ProofCertSourc
     .any(std::convert::identity);
     match (raw.input, has_cert_flags) {
         (Some(_), true) => Err(CliError(
-            "validate-vein-proof-cert cannot combine --input with --cert/--summary/--lean-version"
+            "validate-vein-proof-cert cannot combine --input with --cert/--cert-logical-path/--summary/--lean-version"
                 .to_string(),
         )),
         (Some(input_path), false) => Ok(ProofCertSource::InputJson(input_path)),
@@ -160,6 +194,7 @@ fn resolve_proof_cert_source(raw: RawProofCertFlags) -> CliResult<ProofCertSourc
             })?;
             Ok(ProofCertSource::CertAndSummary {
                 cert,
+                cert_logical_path: raw.cert_logical_path,
                 summary,
                 lean_version,
             })
@@ -220,10 +255,12 @@ fn load_proof_cert_input(source: &ProofCertSource) -> CliResult<VeinProofCertInp
         }
         ProofCertSource::CertAndSummary {
             cert,
+            cert_logical_path,
             summary,
             lean_version,
         } => build_input_from_cert_and_summary(CertSummaryPaths {
             cert_path: cert,
+            cert_logical_path: cert_logical_path.as_deref(),
             summary_path: summary,
             lean_version,
         }),
@@ -238,17 +275,19 @@ fn build_input_from_cert_and_summary(paths: CertSummaryPaths<'_>) -> CliResult<V
             paths.cert_path.display()
         ))
     })?;
-    let cert_envelope = VeinSourceEnvelope::from_bytes(
-        paths.cert_path.display().to_string(),
-        VEIN_LEAN_LANGUAGE,
-        &cert_bytes,
-    )
-    .map_err(|error| {
-        CliError(format!(
-            "cert length for {}: {error}",
-            paths.cert_path.display()
-        ))
-    })?;
+    let envelope_path = paths
+        .cert_logical_path
+        .map(str::to_string)
+        .unwrap_or_else(|| paths.cert_path.display().to_string());
+    let cert_envelope =
+        VeinSourceEnvelope::from_bytes(envelope_path, VEIN_LEAN_LANGUAGE, &cert_bytes).map_err(
+            |error| {
+                CliError(format!(
+                    "cert length for {}: {error}",
+                    paths.cert_path.display()
+                ))
+            },
+        )?;
     let audit = audit_lean_proof_source(&cert_text);
     let summary_bytes = read_ambient_path(paths.summary_path)?;
     let summary: ConsolidationSummary =
@@ -302,4 +341,105 @@ fn collect_witness_digests(summary: &ConsolidationSummary) -> Vec<Blake3Hex> {
             .map(|witness| Blake3Hex::from_bytes(witness.as_bytes())),
     );
     digests
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> std::vec::IntoIter<String> {
+        values
+            .iter()
+            .map(|value| (*value).to_string())
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    #[test]
+    fn parse_proof_cert_args_supports_optional_cert_logical_path() -> Result<(), String> {
+        let with_logical = parse_proof_cert_args(args(&[
+            "--cert",
+            "/tmp/worktree-a/EquivCerts.lean",
+            "--cert-logical-path",
+            "crates/crunch-digest-core/proofs/EquivCerts.lean",
+            "--summary",
+            "/tmp/worktree-a/summary.json",
+            "--lean-version",
+            "Lean 4.16.0",
+        ]))
+        .map_err(|error| error.0)?;
+        match with_logical.source {
+            ProofCertSource::CertAndSummary {
+                cert,
+                cert_logical_path,
+                ..
+            } => {
+                assert_eq!(cert, PathBuf::from("/tmp/worktree-a/EquivCerts.lean"));
+                assert_eq!(
+                    cert_logical_path.as_deref(),
+                    Some("crates/crunch-digest-core/proofs/EquivCerts.lean")
+                );
+            }
+            ProofCertSource::InputJson(_) => {
+                return Err("expected CertAndSummary source".to_string());
+            }
+        }
+
+        let without_logical = parse_proof_cert_args(args(&[
+            "--cert",
+            "/tmp/worktree-a/EquivCerts.lean",
+            "--summary",
+            "/tmp/worktree-a/summary.json",
+            "--lean-version",
+            "Lean 4.16.0",
+        ]))
+        .map_err(|error| error.0)?;
+        match without_logical.source {
+            ProofCertSource::CertAndSummary {
+                cert_logical_path, ..
+            } => assert!(cert_logical_path.is_none()),
+            ProofCertSource::InputJson(_) => {
+                return Err("expected CertAndSummary source".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_proof_cert_args_rejects_empty_nul_traversal_and_input_mix() {
+        let invalid_paths = [
+            "",
+            "   ",
+            "crates/crunch\0/EquivCerts.lean",
+            "..",
+            "../EquivCerts.lean",
+            "crates/../EquivCerts.lean",
+            "crates/crunch-digest-core/..",
+            "crates\\..\\EquivCerts.lean",
+        ];
+        for invalid in invalid_paths {
+            let result = parse_proof_cert_args(args(&[
+                "--cert",
+                "/tmp/worktree-a/EquivCerts.lean",
+                "--cert-logical-path",
+                invalid,
+                "--summary",
+                "/tmp/worktree-a/summary.json",
+                "--lean-version",
+                "Lean 4.16.0",
+            ]));
+            assert!(
+                result.is_err(),
+                "expected --cert-logical-path {invalid:?} to fail closed"
+            );
+        }
+
+        let mixed = parse_proof_cert_args(args(&[
+            "--input",
+            "/tmp/input.json",
+            "--cert-logical-path",
+            "crates/crunch-digest-core/proofs/EquivCerts.lean",
+        ]));
+        assert!(mixed.is_err());
+    }
 }

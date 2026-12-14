@@ -478,3 +478,178 @@ fn validate_vein_proof_cert_rejects_sorry_custom_axiom_and_overclaims()
     );
     Ok(())
 }
+
+#[test]
+fn validate_vein_proof_cert_logical_path_is_worktree_independent_and_backwards_compatible()
+-> Result<(), Box<dyn std::error::Error>> {
+    const LOGICAL_CERT_PATH: &str = "crates/crunch-digest-core/proofs/EquivCerts.lean";
+
+    let worktree_a = TestDirectory::create("proof-cert-logical-a")?;
+    let worktree_b = TestDirectory::create("proof-cert-logical-b")?;
+    let cert_a = worktree_a.write("EquivCerts.lean", VALID_EQUIV_CERTS_LEAN.as_bytes())?;
+    let cert_b = worktree_b.write("EquivCerts.lean", VALID_EQUIV_CERTS_LEAN.as_bytes())?;
+    let summary_a = worktree_a.write("vein-consolidate.json", WAVE22_SUMMARY_JSON.as_bytes())?;
+    let summary_b = worktree_b.write("vein-consolidate.json", WAVE22_SUMMARY_JSON.as_bytes())?;
+    assert_ne!(cert_a, cert_b);
+
+    let out_a = worktree_a.path.join("receipt.json");
+    let out_b = worktree_b.path.join("receipt.json");
+    let preserves_a = worktree_a.path.join("receipt.preserves");
+    let preserves_b = worktree_b.path.join("receipt.preserves");
+
+    let run_a = run(
+        &worktree_a.path,
+        &[
+            "validate-vein-proof-cert",
+            "--cert",
+            &cert_a.to_string_lossy(),
+            "--cert-logical-path",
+            LOGICAL_CERT_PATH,
+            "--summary",
+            &summary_a.to_string_lossy(),
+            "--lean-version",
+            LEAN_VERSION_SAMPLE,
+            "--out",
+            &out_a.to_string_lossy(),
+            "--preserves-out",
+            &preserves_a.to_string_lossy(),
+        ],
+    )?;
+    assert!(run_a.status.success(), "{}", output_text(&run_a));
+
+    let run_b = run(
+        &worktree_b.path,
+        &[
+            "validate-vein-proof-cert",
+            "--cert",
+            &cert_b.to_string_lossy(),
+            "--cert-logical-path",
+            LOGICAL_CERT_PATH,
+            "--summary",
+            &summary_b.to_string_lossy(),
+            "--lean-version",
+            LEAN_VERSION_SAMPLE,
+            "--out",
+            &out_b.to_string_lossy(),
+            "--preserves-out",
+            &preserves_b.to_string_lossy(),
+        ],
+    )?;
+    assert!(run_b.status.success(), "{}", output_text(&run_b));
+
+    let json_a = fs::read(&out_a)?;
+    let json_b = fs::read(&out_b)?;
+    assert_eq!(json_a, json_b);
+    assert_eq!(fs::read(&preserves_a)?, fs::read(&preserves_b)?);
+
+    let report_a: serde_json::Value = serde_json::from_slice(&json_a)?;
+    let report_b: serde_json::Value = serde_json::from_slice(&json_b)?;
+    assert_eq!(report_a["passed"], true);
+    assert_eq!(
+        report_a["receipt"]["cert_envelope"]["path"],
+        LOGICAL_CERT_PATH
+    );
+    assert_eq!(
+        report_a["json_projection"]["cert_envelope"]["path"],
+        LOGICAL_CERT_PATH
+    );
+    assert_eq!(
+        report_a["receipt"]["receipt_identity"],
+        report_b["receipt"]["receipt_identity"]
+    );
+    assert_eq!(
+        report_a["receipt"]["valence_projection_identity"],
+        report_b["receipt"]["valence_projection_identity"]
+    );
+
+    // Backwards compatibility: omitting --cert-logical-path falls back to --cert.
+    let legacy_a = run(
+        &worktree_a.path,
+        &[
+            "validate-vein-proof-cert",
+            "--cert",
+            &cert_a.to_string_lossy(),
+            "--summary",
+            &summary_a.to_string_lossy(),
+            "--lean-version",
+            LEAN_VERSION_SAMPLE,
+        ],
+    )?;
+    assert!(legacy_a.status.success(), "{}", output_text(&legacy_a));
+    let legacy_b = run(
+        &worktree_b.path,
+        &[
+            "validate-vein-proof-cert",
+            "--cert",
+            &cert_b.to_string_lossy(),
+            "--summary",
+            &summary_b.to_string_lossy(),
+            "--lean-version",
+            LEAN_VERSION_SAMPLE,
+        ],
+    )?;
+    assert!(legacy_b.status.success(), "{}", output_text(&legacy_b));
+
+    let legacy_report_a: serde_json::Value = serde_json::from_slice(&legacy_a.stdout)?;
+    let legacy_report_b: serde_json::Value = serde_json::from_slice(&legacy_b.stdout)?;
+    assert_eq!(
+        legacy_report_a["receipt"]["cert_envelope"]["path"],
+        cert_a.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        legacy_report_b["receipt"]["cert_envelope"]["path"],
+        cert_b.to_string_lossy().as_ref()
+    );
+    assert_ne!(
+        legacy_report_a["receipt"]["receipt_identity"],
+        legacy_report_b["receipt"]["receipt_identity"]
+    );
+    Ok(())
+}
+
+#[test]
+fn validate_vein_proof_cert_rejects_empty_and_traversal_logical_paths()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = TestDirectory::create("proof-cert-logical-neg")?;
+    let cert_path = directory.write("EquivCerts.lean", VALID_EQUIV_CERTS_LEAN.as_bytes())?;
+    let summary_path = directory.write("vein-consolidate.json", WAVE22_SUMMARY_JSON.as_bytes())?;
+    let forbidden_out = directory.path.join("must-not-exist.json");
+    let forbidden_preserves = directory.path.join("must-not-exist.preserves");
+
+    for invalid_logical_path in [
+        "",
+        "   ",
+        "..",
+        "../EquivCerts.lean",
+        "crates/../EquivCerts.lean",
+        "crates/crunch-digest-core/..",
+        "crates\\..\\EquivCerts.lean",
+    ] {
+        let output = run(
+            &directory.path,
+            &[
+                "validate-vein-proof-cert",
+                "--cert",
+                &cert_path.to_string_lossy(),
+                "--cert-logical-path",
+                invalid_logical_path,
+                "--summary",
+                &summary_path.to_string_lossy(),
+                "--lean-version",
+                LEAN_VERSION_SAMPLE,
+                "--out",
+                &forbidden_out.to_string_lossy(),
+                "--preserves-out",
+                &forbidden_preserves.to_string_lossy(),
+            ],
+        )?;
+        assert!(
+            !output.status.success(),
+            "expected failure for --cert-logical-path {invalid_logical_path:?}, got: {}",
+            output_text(&output)
+        );
+        assert!(!forbidden_out.exists());
+        assert!(!forbidden_preserves.exists());
+    }
+    Ok(())
+}
