@@ -1,0 +1,16 @@
+{
+  "depends_on": [
+    "add-pinned-nickel-eval-and-pure-preserves-core",
+    "add-spacewasm-mvp-adapter-profile",
+    "add-wit-component-adapter-suite"
+  ],
+  "groups": [
+    "derive-world",
+    "wave-11"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}
