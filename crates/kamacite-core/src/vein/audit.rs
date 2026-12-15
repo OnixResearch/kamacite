@@ -37,6 +37,7 @@ pub const VEIN_NICKEL_EQUIVALENCE_SCHEMA_VERSION: &str = "kamacite.vein-nickel-e
 pub const VEIN_PROOF_CERT_SCHEMA_VERSION: &str = "kamacite.vein-proof-cert-receipt.v1";
 pub const VEIN_PROOF_CERT_VALENCE_SCHEMA_VERSION: &str = "kamacite.vein-proof-cert-valence.v1";
 pub const VEIN_PROOF_CERT_JSON_PROJECTION: &str = "kamacite.vein-proof-cert-receipt.v1.compat-json";
+pub const VEIN_NICKEL_CONTRACTS_SCHEMA_VERSION: &str = "kamacite.vein-nickel-contracts.v1";
 pub const VEIN_RECORDED_ONLY_ROLE: &str = "recorded-only";
 pub const VEIN_BOUNDARY_ROLE: &str = "boundary";
 pub const VEIN_NICKEL_LANGUAGE: &str = "nickel";
@@ -49,6 +50,10 @@ pub const VEIN_NICKEL_EQUIVALENCE_NON_CLAIMS: &[&str] = &[
     "not equivalence of Nickel contracts, metadata, laziness, or unevaluated source",
     "source envelopes bind only the named top-level files, not their import closure",
     "not Nickel evaluator correctness",
+];
+pub const VEIN_NICKEL_CONTRACTS_NON_CLAIMS: &[&str] = &[
+    "evaluated bindings cover only JSON-compatible Nickel export values",
+    "source envelopes bind the named top-level files, not Nickel evaluator correctness",
 ];
 pub const VEIN_PROOF_CERT_REQUIRED_NON_CLAIMS: &[&str] = &[
     "not verifier soundness",
@@ -77,6 +82,7 @@ const VEIN_VALENCE_ROOT_LABEL: &str = "kamacite-vein-valence-v1";
 const VEIN_SOURCE_SCOPE_ROOT_LABEL: &str = "kamacite-vein-source-scope-v1";
 const VEIN_FINDINGS_ROOT_LABEL: &str = "kamacite-vein-findings-v1";
 const VEIN_NICKEL_EQUIVALENCE_ROOT_LABEL: &str = "kamacite-vein-nickel-equivalence-v1";
+const VEIN_NICKEL_CONTRACTS_ROOT_LABEL: &str = "kamacite-vein-nickel-contracts-v1";
 const VEIN_PROOF_CERT_ROOT_LABEL: &str = "kamacite-vein-proof-cert-receipt-v1";
 const VEIN_PROOF_CERT_VALENCE_ROOT_LABEL: &str = "kamacite-vein-proof-cert-valence-v1";
 const MAX_JACCARD_MILLIS: u32 = 1000;
@@ -88,11 +94,13 @@ const REQUIREMENT_FINDINGS: &str = "kamacite.vein_audit.findings";
 const REQUIREMENT_EXTRACTIONS: &str = "kamacite.vein_audit.extractions";
 const REQUIREMENT_VALENCE: &str = "kamacite.vein_audit.valence_export";
 const REQUIREMENT_NICKEL_EQUIVALENCE: &str = "kamacite.vein_audit.nickel_equivalence";
+const REQUIREMENT_NICKEL_CONTRACTS: &str = "kamacite.vein_audit.nickel_contracts";
 const REQUIREMENT_PROOF_CERT_PROFILE: &str = "kamacite.vein_proof_cert.profile";
 const REQUIREMENT_PROOF_CERT_SOUNDNESS: &str = "kamacite.vein_proof_cert.soundness";
 const REQUIREMENT_PROOF_CERT_IDENTITY: &str = "kamacite.vein_proof_cert.identity";
 const REQUIREMENT_PROOF_CERT_VALENCE: &str = "kamacite.vein_proof_cert.valence_export";
 const REQUIREMENT_PROOF_CERT_NON_CLAIMS: &str = "kamacite.vein_proof_cert.non_claims";
+const REQUIREMENT_PROOF_CERT_COMPILER_LAB: &str = "kamacite.vein_proof_cert.compiler_lab_audit";
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -222,6 +230,32 @@ pub struct LeanProofSoundnessAudit {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct CompilerLabAuditInput {
+    pub passed: bool,
+    pub axiom_audit_passed: bool,
+    pub audit_blake3: Blake3Hex,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_blake3: Option<Blake3Hex>,
+    pub lean_version: String,
+    pub theorem_count: u64,
+    #[serde(default)]
+    pub allowed_axioms: Vec<String>,
+    pub kani_status: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompilerLabAuditEvidence {
+    pub audit_blake3: Blake3Hex,
+    pub cert_blake3: Blake3Hex,
+    pub lean_version: String,
+    pub theorem_count: u64,
+    pub allowed_axioms: Vec<String>,
+    pub kani_status: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct VeinProofCertInput {
     pub schema_version: String,
     pub shared_crate_name: String,
@@ -243,6 +277,8 @@ pub struct VeinProofCertInput {
     pub rust_nickel_verified: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rust_nickel_drifted: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiler_lab_audit: Option<CompilerLabAuditInput>,
     pub non_claims: Vec<String>,
     #[serde(default)]
     pub semantic_claims: Vec<String>,
@@ -292,6 +328,8 @@ pub struct VeinProofCertJsonProjection {
     pub drift_witness_digests: Vec<Blake3Hex>,
     pub rust_nickel_verified: Option<u64>,
     pub rust_nickel_drifted: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiler_lab_audit: Option<CompilerLabAuditEvidence>,
     pub non_claims: Vec<String>,
     pub valence_projection: VeinProofCertValenceProjection,
     pub valence_projection_identity: WireIdentity,
@@ -318,9 +356,56 @@ pub struct VeinProofCertReceipt {
     pub drift_witness_digests: Vec<Blake3Hex>,
     pub rust_nickel_verified: Option<u64>,
     pub rust_nickel_drifted: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiler_lab_audit: Option<CompilerLabAuditEvidence>,
     pub non_claims: Vec<String>,
     pub valence_projection: VeinProofCertValenceProjection,
     pub valence_projection_identity: WireIdentity,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NickelContractBinding {
+    pub name: String,
+    pub value_json: String,
+    pub value_identity: WireIdentity,
+    pub regex_patterns: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NickelContractFileInput {
+    pub source_envelope: VeinSourceEnvelope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluated_json_bytes: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluated_preserves_bytes: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct EvaluatedNickelContractFile {
+    pub source_envelope: VeinSourceEnvelope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_identity: Option<WireIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluated_value: Option<serde_json::Value>,
+    pub bindings: Vec<NickelContractBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NickelContractsManifest {
+    pub schema_version: String,
+    pub canonical_codec: String,
+    pub evaluator_id: String,
+    pub passed: bool,
+    pub manifest_identity: WireIdentity,
+    /// Canonical packed Preserves manifest bytes; `manifest_identity` hashes them.
+    pub preserves_bytes: Vec<u8>,
+    pub files: Vec<EvaluatedNickelContractFile>,
+    pub non_claims: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -381,6 +466,29 @@ struct VeinProofCertReceiptBody<'a> {
     drift_witness_digests: &'a [Blake3Hex],
     rust_nickel_verified: Option<u64>,
     rust_nickel_drifted: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compiler_lab_audit: Option<&'a CompilerLabAuditEvidence>,
+    non_claims: &'a [String],
+}
+
+#[derive(Serialize)]
+#[serde(rename = "kamacite-vein-nickel-contract-file-v1")]
+struct NickelContractFileBody<'a> {
+    source_envelope: &'a VeinSourceEnvelope,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value_identity: Option<&'a WireIdentity>,
+    bindings: &'a [NickelContractBinding],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename = "kamacite-vein-nickel-contracts-v1")]
+struct NickelContractsManifestBody<'a> {
+    schema_version: &'a str,
+    evaluator_id: &'a str,
+    passed: bool,
+    files: Vec<NickelContractFileBody<'a>>,
     non_claims: &'a [String],
 }
 
@@ -1015,6 +1123,7 @@ pub fn validate_vein_proof_cert(
         ));
     }
     validate_proof_cert_soundness(&mut diagnostics, input);
+    validate_proof_cert_compiler_lab_audit(&mut diagnostics, input);
     validate_proof_cert_non_claims(&mut diagnostics, input);
     if !diagnostics.is_empty() {
         return Err(diagnostics.into_sorted());
@@ -1047,9 +1156,77 @@ pub fn vein_proof_cert_json_projection(
         drift_witness_digests: receipt.drift_witness_digests.clone(),
         rust_nickel_verified: receipt.rust_nickel_verified,
         rust_nickel_drifted: receipt.rust_nickel_drifted,
+        compiler_lab_audit: receipt.compiler_lab_audit.clone(),
         non_claims: receipt.non_claims.clone(),
         valence_projection: receipt.valence_projection.clone(),
         valence_projection_identity: receipt.valence_projection_identity.clone(),
+    }
+}
+
+fn validate_proof_cert_compiler_lab_audit(
+    diagnostics: &mut DiagnosticSink,
+    input: &VeinProofCertInput,
+) {
+    let Some(audit) = input.compiler_lab_audit.as_ref() else {
+        return;
+    };
+    if !audit.passed {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticCode::UnsupportedClaim,
+            REQUIREMENT_PROOF_CERT_COMPILER_LAB,
+            "vein.proof_cert.compiler_lab_audit.passed",
+            "compiler-lab vein-equiv audit must report passed == true",
+        ));
+    }
+    if !audit.axiom_audit_passed {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticCode::UnsupportedClaim,
+            REQUIREMENT_PROOF_CERT_COMPILER_LAB,
+            "vein.proof_cert.compiler_lab_audit.axiom_audit_passed",
+            "compiler-lab vein-equiv audit must report axiom_audit_passed == true",
+        ));
+    }
+    match (&audit.cert_blake3, input.cert_source.as_deref()) {
+        (None, _) => {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticCode::SourceHashMismatch,
+                REQUIREMENT_PROOF_CERT_COMPILER_LAB,
+                "vein.proof_cert.compiler_lab_audit.cert_blake3",
+                "compiler-lab vein-equiv audit must bind cert_blake3",
+            ));
+        }
+        (Some(audit_cert_blake3), Some(cert_source)) => {
+            let expected = Blake3Hex::from_bytes(cert_source.as_bytes());
+            if audit_cert_blake3 != &expected {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagnosticCode::SourceHashMismatch,
+                        REQUIREMENT_PROOF_CERT_COMPILER_LAB,
+                        "vein.proof_cert.compiler_lab_audit.cert_blake3",
+                        "compiler-lab vein-equiv cert_blake3 does not match EquivCerts.lean bytes",
+                    )
+                    .with_detail("expected_cert_blake3", expected.as_str())
+                    .with_detail("audit_cert_blake3", audit_cert_blake3.as_str()),
+                );
+            }
+        }
+        (Some(_), None) => {}
+    }
+    if audit.lean_version.trim().is_empty() {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticCode::IncompleteMetadata,
+            REQUIREMENT_PROOF_CERT_COMPILER_LAB,
+            "vein.proof_cert.compiler_lab_audit.lean_version",
+            "compiler-lab vein-equiv audit must record lean_version",
+        ));
+    }
+    if audit.kani_status.trim().is_empty() {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticCode::IncompleteMetadata,
+            REQUIREMENT_PROOF_CERT_COMPILER_LAB,
+            "vein.proof_cert.compiler_lab_audit.kani_status",
+            "compiler-lab vein-equiv audit must record kani_status",
+        ));
     }
 }
 
@@ -1186,6 +1363,19 @@ fn build_proof_cert_receipt(
         .into_iter()
         .collect::<Vec<_>>();
     let non_claims = canonical_non_claims(&input.non_claims, VEIN_PROOF_CERT_NON_CLAIMS);
+    let compiler_lab_audit = input.compiler_lab_audit.as_ref().and_then(|audit| {
+        audit
+            .cert_blake3
+            .as_ref()
+            .map(|cert_blake3| CompilerLabAuditEvidence {
+                audit_blake3: audit.audit_blake3.clone(),
+                cert_blake3: cert_blake3.clone(),
+                lean_version: audit.lean_version.clone(),
+                theorem_count: audit.theorem_count,
+                allowed_axioms: audit.allowed_axioms.clone(),
+                kani_status: audit.kani_status.clone(),
+            })
+    });
     let body = VeinProofCertReceiptBody {
         schema_version: VEIN_PROOF_CERT_SCHEMA_VERSION,
         shared_crate_name: &input.shared_crate_name,
@@ -1202,6 +1392,7 @@ fn build_proof_cert_receipt(
         drift_witness_digests: &drift_witness_digests,
         rust_nickel_verified: input.rust_nickel_verified,
         rust_nickel_drifted: input.rust_nickel_drifted,
+        compiler_lab_audit: compiler_lab_audit.as_ref(),
         non_claims: &non_claims,
     };
     let preserves_bytes = encode_preserves(
@@ -1264,10 +1455,223 @@ fn build_proof_cert_receipt(
         drift_witness_digests,
         rust_nickel_verified: input.rust_nickel_verified,
         rust_nickel_drifted: input.rust_nickel_drifted,
+        compiler_lab_audit,
         non_claims,
         valence_projection,
         valence_projection_identity,
     })
+}
+
+/// Builds a deterministic, Preserves-bound manifest of evaluated Nickel
+/// contract files, preserving each file's source BLAKE3 envelope and
+/// extracting sorted bindings and resolved regex patterns.
+pub fn build_nickel_contracts_manifest(
+    evaluator_id: &str,
+    mut file_inputs: Vec<NickelContractFileInput>,
+) -> Result<NickelContractsManifest, Vec<Diagnostic>> {
+    let mut diagnostics = DiagnosticSink::default();
+    if evaluator_id.trim().is_empty() {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticCode::UnsupportedEvaluatorIdentity,
+            REQUIREMENT_NICKEL_CONTRACTS,
+            "vein.nickel_contracts.evaluator_id",
+            "Nickel contracts manifest must name the reference evaluator",
+        ));
+    }
+    if file_inputs.is_empty() {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticCode::IncompleteMetadata,
+            REQUIREMENT_NICKEL_CONTRACTS,
+            "vein.nickel_contracts.files",
+            "Nickel contracts manifest requires at least one file",
+        ));
+    }
+    file_inputs.sort_by(|left, right| left.source_envelope.path.cmp(&right.source_envelope.path));
+    for file in &file_inputs {
+        diagnostics.validate_envelope(&file.source_envelope, "vein.nickel_contracts.files");
+        if file.source_envelope.language != VEIN_NICKEL_LANGUAGE {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticCode::UnsupportedArtifactClass,
+                REQUIREMENT_NICKEL_CONTRACTS,
+                "vein.nickel_contracts.files",
+                "Nickel contract source envelopes must declare the nickel language",
+            ));
+        }
+    }
+    if !diagnostics.is_empty() {
+        return Err(diagnostics.into_sorted());
+    }
+
+    let mut evaluated_files = Vec::with_capacity(file_inputs.len());
+    let mut all_passed = true;
+    for file in file_inputs {
+        if let Some(error) = file.error {
+            all_passed = false;
+            evaluated_files.push(EvaluatedNickelContractFile {
+                source_envelope: file.source_envelope,
+                value_identity: None,
+                evaluated_value: None,
+                bindings: Vec::new(),
+                error: Some(error),
+            });
+            continue;
+        }
+        let Some(preserves_bytes) = file.evaluated_preserves_bytes.as_deref() else {
+            all_passed = false;
+            evaluated_files.push(EvaluatedNickelContractFile {
+                source_envelope: file.source_envelope,
+                value_identity: None,
+                evaluated_value: None,
+                bindings: Vec::new(),
+                error: Some("missing evaluated Preserves payload".to_string()),
+            });
+            continue;
+        };
+        let value_identity = match canonical_nickel_value_identity(
+            preserves_bytes,
+            "vein.nickel_contracts.evaluated_preserves_bytes",
+        ) {
+            Ok(identity) => identity,
+            Err(diagnostic) => {
+                all_passed = false;
+                evaluated_files.push(EvaluatedNickelContractFile {
+                    source_envelope: file.source_envelope,
+                    value_identity: None,
+                    evaluated_value: None,
+                    bindings: Vec::new(),
+                    error: Some(diagnostic.message),
+                });
+                continue;
+            }
+        };
+        let Some(json_bytes) = file.evaluated_json_bytes.as_deref() else {
+            all_passed = false;
+            evaluated_files.push(EvaluatedNickelContractFile {
+                source_envelope: file.source_envelope,
+                value_identity: Some(value_identity),
+                evaluated_value: None,
+                bindings: Vec::new(),
+                error: Some("missing evaluated JSON payload".to_string()),
+            });
+            continue;
+        };
+        let evaluated_value: serde_json::Value = match serde_json::from_slice(json_bytes) {
+            Ok(value) => value,
+            Err(error) => {
+                all_passed = false;
+                evaluated_files.push(EvaluatedNickelContractFile {
+                    source_envelope: file.source_envelope,
+                    value_identity: Some(value_identity),
+                    evaluated_value: None,
+                    bindings: Vec::new(),
+                    error: Some(format!("evaluated JSON parse failed: {error}")),
+                });
+                continue;
+            }
+        };
+        let bindings = extract_nickel_contract_bindings(&evaluated_value);
+        evaluated_files.push(EvaluatedNickelContractFile {
+            source_envelope: file.source_envelope,
+            value_identity: Some(value_identity),
+            evaluated_value: Some(evaluated_value),
+            bindings,
+            error: None,
+        });
+    }
+
+    let non_claims = canonical_non_claims(&[], VEIN_NICKEL_CONTRACTS_NON_CLAIMS);
+    let file_bodies = evaluated_files
+        .iter()
+        .map(|file| NickelContractFileBody {
+            source_envelope: &file.source_envelope,
+            value_identity: file.value_identity.as_ref(),
+            bindings: &file.bindings,
+            error: file.error.as_deref(),
+        })
+        .collect::<Vec<_>>();
+    let body = NickelContractsManifestBody {
+        schema_version: VEIN_NICKEL_CONTRACTS_SCHEMA_VERSION,
+        evaluator_id,
+        passed: all_passed,
+        files: file_bodies,
+        non_claims: &non_claims,
+    };
+    let preserves_bytes = encode_preserves(
+        &body,
+        PreservesEncodeSpec {
+            schema_version: VEIN_NICKEL_CONTRACTS_SCHEMA_VERSION,
+            root_label: VEIN_NICKEL_CONTRACTS_ROOT_LABEL,
+            requirement: REQUIREMENT_NICKEL_CONTRACTS,
+        },
+    )
+    .map_err(|diagnostic| vec![diagnostic])?;
+    let manifest_identity = compute_identity(IdentityDomain::Receipt, &preserves_bytes);
+    Ok(NickelContractsManifest {
+        schema_version: VEIN_NICKEL_CONTRACTS_SCHEMA_VERSION.to_string(),
+        canonical_codec: PRESERVES_CANONICAL_CODEC.to_string(),
+        evaluator_id: evaluator_id.to_string(),
+        passed: all_passed,
+        manifest_identity,
+        preserves_bytes,
+        files: evaluated_files,
+        non_claims,
+    })
+}
+
+fn extract_nickel_contract_bindings(value: &serde_json::Value) -> Vec<NickelContractBinding> {
+    let Some(map) = value.as_object() else {
+        return Vec::new();
+    };
+    let mut keys = map.keys().collect::<Vec<_>>();
+    keys.sort();
+    let mut bindings = Vec::with_capacity(keys.len());
+    for key in keys {
+        let Some(entry) = map.get(key) else {
+            continue;
+        };
+        let value_json = serde_json::to_string(entry).unwrap_or_default();
+        let value_identity =
+            compute_identity(IdentityDomain::CanonicalValue, value_json.as_bytes());
+        let mut patterns = BTreeSet::new();
+        collect_regex_patterns(key, entry, &mut patterns);
+        bindings.push(NickelContractBinding {
+            name: key.clone(),
+            value_json,
+            value_identity,
+            regex_patterns: patterns.into_iter().collect(),
+        });
+    }
+    bindings
+}
+
+fn collect_regex_patterns(key: &str, value: &serde_json::Value, patterns: &mut BTreeSet<String>) {
+    match value {
+        serde_json::Value::String(text) => {
+            let key_lower = key.to_ascii_lowercase();
+            let looks_like_regex_key = matches!(
+                key_lower.as_str(),
+                "regex" | "pattern" | "match" | "re" | "expr"
+            ) || key_lower.ends_with("_regex")
+                || key_lower.ends_with("_pattern")
+                || key_lower.ends_with("_re");
+            let looks_like_anchored_regex =
+                text.len() >= 2 && (text.starts_with('^') || text.ends_with('$'));
+            if looks_like_regex_key || looks_like_anchored_regex {
+                patterns.insert(text.clone());
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_regex_patterns(key, item, patterns);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (nested_key, nested_value) in map {
+                collect_regex_patterns(nested_key, nested_value, patterns);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
 }
 
 const fn is_lean_ident_start(byte: u8) -> bool {
@@ -1712,6 +2116,7 @@ theorem equiv_digest_core (n : Nat) : n = n + 1 := trust_me_equiv n
             drift_witness_digests: vec![witness_a, witness_b],
             rust_nickel_verified: Some(3),
             rust_nickel_drifted: Some(0),
+            compiler_lab_audit: None,
             non_claims: default_vein_proof_cert_non_claims(),
             semantic_claims: Vec::new(),
         }
@@ -1940,5 +2345,153 @@ theorem equiv_digest_core (n : Nat) : n = n + 1 := trust_me_equiv n
                 "missing {code:?} in {diagnostics:?}"
             );
         }
+    }
+
+    #[test]
+    fn chains_compiler_lab_audit_and_fails_closed_on_mismatch_or_failed_audit() {
+        let base_input = valid_proof_cert_input();
+        let base_receipt = validate_vein_proof_cert(&base_input);
+        assert!(base_receipt.is_ok(), "{base_receipt:?}");
+        let Ok(base_receipt) = base_receipt else {
+            return;
+        };
+        assert!(base_receipt.compiler_lab_audit.is_none());
+
+        let cert_blake3 = Blake3Hex::from_bytes(VALID_EQUIV_CERTS_LEAN.as_bytes());
+        let audit_blake3 = Blake3Hex::from_bytes(b"{\"passed\":true,\"axiom_audit_passed\":true}");
+        let mut chained = valid_proof_cert_input();
+        chained.compiler_lab_audit = Some(CompilerLabAuditInput {
+            passed: true,
+            axiom_audit_passed: true,
+            audit_blake3: audit_blake3.clone(),
+            cert_blake3: Some(cert_blake3.clone()),
+            lean_version: "Lean 4.16.0".to_string(),
+            theorem_count: 2,
+            allowed_axioms: vec![
+                "propext".to_string(),
+                "Classical.choice".to_string(),
+                "Quot.sound".to_string(),
+            ],
+            kani_status: "skipped".to_string(),
+        });
+        let chained_receipt = validate_vein_proof_cert(&chained);
+        assert!(chained_receipt.is_ok(), "{chained_receipt:?}");
+        let Ok(chained_receipt) = chained_receipt else {
+            return;
+        };
+        assert_ne!(
+            chained_receipt.receipt_identity,
+            base_receipt.receipt_identity
+        );
+        let expected_evidence = CompilerLabAuditEvidence {
+            audit_blake3: audit_blake3.clone(),
+            cert_blake3,
+            lean_version: "Lean 4.16.0".to_string(),
+            theorem_count: 2,
+            allowed_axioms: vec![
+                "propext".to_string(),
+                "Classical.choice".to_string(),
+                "Quot.sound".to_string(),
+            ],
+            kani_status: "skipped".to_string(),
+        };
+        assert_eq!(
+            chained_receipt.compiler_lab_audit.as_ref(),
+            Some(&expected_evidence)
+        );
+        let json_proj = vein_proof_cert_json_projection(&chained_receipt);
+        assert_eq!(json_proj.compiler_lab_audit, Some(expected_evidence));
+
+        let mut mismatch = chained.clone();
+        if let Some(audit) = mismatch.compiler_lab_audit.as_mut() {
+            audit.cert_blake3 = Some(Blake3Hex::from_bytes(b"different cert bytes"));
+        }
+        let mismatch_err = validate_vein_proof_cert(&mismatch)
+            .err()
+            .unwrap_or_default();
+        assert!(
+            mismatch_err.iter().any(|diagnostic| {
+                diagnostic.code == DiagnosticCode::SourceHashMismatch
+                    && diagnostic.field == "vein.proof_cert.compiler_lab_audit.cert_blake3"
+            }),
+            "{mismatch_err:?}"
+        );
+
+        let mut failed_audit = chained;
+        if let Some(audit) = failed_audit.compiler_lab_audit.as_mut() {
+            audit.passed = false;
+            audit.axiom_audit_passed = false;
+        }
+        let failed_err = validate_vein_proof_cert(&failed_audit)
+            .err()
+            .unwrap_or_default();
+        assert!(
+            failed_err.iter().any(|diagnostic| {
+                diagnostic.field == "vein.proof_cert.compiler_lab_audit.passed"
+            }),
+            "{failed_err:?}"
+        );
+        assert!(
+            failed_err.iter().any(|diagnostic| {
+                diagnostic.field == "vein.proof_cert.compiler_lab_audit.axiom_audit_passed"
+            }),
+            "{failed_err:?}"
+        );
+    }
+
+    #[test]
+    fn builds_deterministic_nickel_contracts_manifest_with_regex_bindings() {
+        let json_a = br#"{"Blake3Hex":{"pattern":"^[0-9a-f]{64}$","len":64},"tag_re":"^[a-z]+$"}"#;
+        let json_b = br#"{"port":8080}"#;
+        let file_a = NickelContractFileInput {
+            source_envelope: envelope(EnvelopeFixture {
+                path: "contracts/a.ncl",
+                language: VEIN_NICKEL_LANGUAGE,
+                bytes:
+                    b"let hex = \"^[0-9a-f]{64}$\" in { Blake3Hex = { pattern = hex, len = 64 } }",
+            }),
+            evaluated_json_bytes: Some(json_a.to_vec()),
+            evaluated_preserves_bytes: Some(nickel_value(json_a)),
+            error: None,
+        };
+        let file_b = NickelContractFileInput {
+            source_envelope: envelope(EnvelopeFixture {
+                path: "contracts/b.ncl",
+                language: VEIN_NICKEL_LANGUAGE,
+                bytes: b"{ port = 8080 }",
+            }),
+            evaluated_json_bytes: Some(json_b.to_vec()),
+            evaluated_preserves_bytes: Some(nickel_value(json_b)),
+            error: None,
+        };
+        let first = build_nickel_contracts_manifest(
+            "nickel-reference-cli:test",
+            vec![file_b.clone(), file_a.clone()],
+        );
+        let second =
+            build_nickel_contracts_manifest("nickel-reference-cli:test", vec![file_a, file_b]);
+        assert!(first.is_ok(), "{first:?}");
+        assert_eq!(first, second);
+        let Ok(manifest) = first else {
+            return;
+        };
+        assert!(manifest.passed);
+        assert_eq!(manifest.files.len(), 2);
+        assert_eq!(manifest.files[0].source_envelope.path, "contracts/a.ncl");
+        assert_eq!(manifest.files[0].bindings.len(), 2);
+        assert_eq!(manifest.files[0].bindings[0].name, "Blake3Hex");
+        assert_eq!(
+            manifest.files[0].bindings[0].regex_patterns,
+            vec!["^[0-9a-f]{64}$".to_string()]
+        );
+        assert_eq!(manifest.files[0].bindings[1].name, "tag_re");
+        assert_eq!(
+            manifest.files[0].bindings[1].regex_patterns,
+            vec!["^[a-z]+$".to_string()]
+        );
+        assert_eq!(
+            manifest.manifest_identity,
+            compute_identity(IdentityDomain::Receipt, &manifest.preserves_bytes)
+        );
     }
 }

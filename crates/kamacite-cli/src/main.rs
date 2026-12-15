@@ -209,6 +209,7 @@ enum Command {
     ValidateVeinAudit(vein_commands::AuditArgs),
     ValidateVeinProofCert(vein_commands::ProofCertArgs),
     VerifyNickelEquivalence(vein_commands::NickelEquivalenceArgs),
+    ExportNickelContracts(vein_commands::ExportNickelContractsArgs),
     Help,
 }
 
@@ -968,6 +969,7 @@ fn run() -> CliResult<i32> {
         Command::VerifyNickelEquivalence(args) => {
             vein_commands::run_verify_nickel_equivalence(&args)
         }
+        Command::ExportNickelContracts(args) => vein_commands::run_export_nickel_contracts(&args),
         Command::Help => {
             print_help();
             Ok(EXIT_SUCCESS)
@@ -1000,6 +1002,8 @@ fn parse_command(args: Vec<String>) -> CliResult<Command> {
         }
         "verify-nickel-equivalence" => vein_commands::parse_nickel_equivalence_args(args_iter)
             .map(Command::VerifyNickelEquivalence),
+        "export-nickel-contracts" => vein_commands::parse_nickel_contracts_args(args_iter)
+            .map(Command::ExportNickelContracts),
         "help" | "--help" | "-h" => Ok(Command::Help),
         unknown => Err(CliError(format!("unknown command: {unknown}"))),
     }
@@ -4157,8 +4161,9 @@ fn print_help() {
          kamacite-validate migrate-preserves [--root PATH] [--manifest PATH] [--manifest-source PATH] [--update] [--report PATH]\n\
          kamacite-validate docs collect|check|render|run-cells|update [--root PATH] [--config PATH] [--contract PATH] [--manifest PATH] [--evaluator-command PATH] [--format FORMAT] [--profile PROFILE] [--target TARGET] [--dry-run]\n\
          kamacite-validate validate-vein-audit --input PATH [--output PATH]\n\
-         kamacite-validate validate-vein-proof-cert (--input PATH | --cert PATH [--cert-logical-path PATH] --summary PATH --lean-version TEXT) [--out PATH] [--preserves-out PATH]\n\
-         kamacite-validate verify-nickel-equivalence --before PATH --after PATH [--output PATH] [--evaluator-command PATH]"
+         kamacite-validate validate-vein-proof-cert (--input PATH | --cert PATH [--cert-logical-path PATH] --summary PATH --lean-version TEXT) [--compiler-lab-audit PATH] [--out PATH] [--preserves-out PATH]\n\
+         kamacite-validate verify-nickel-equivalence --before PATH --after PATH [--output PATH] [--evaluator-command PATH]\n\
+         kamacite-validate export-nickel-contracts --file PATH [--file PATH ...] [--out PATH] [--preserves-out PATH] [--evaluator-command PATH]"
     );
 }
 

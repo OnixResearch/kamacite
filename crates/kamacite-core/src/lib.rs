@@ -272,8 +272,11 @@ pub use valence_export::{
     export_identity_key, export_valence_receipt, valence_conformance_identity,
 };
 pub use vein_audit::{
-    LeanProofSoundnessAudit, NickelEquivalenceInput, NickelEquivalenceReceipt,
+    CompilerLabAuditEvidence, CompilerLabAuditInput, EvaluatedNickelContractFile,
+    LeanProofSoundnessAudit, NickelContractBinding, NickelContractFileInput,
+    NickelContractsManifest, NickelEquivalenceInput, NickelEquivalenceReceipt,
     VEIN_AUDIT_SCHEMA_VERSION, VEIN_BOUNDARY_ROLE, VEIN_LEAN_LANGUAGE,
+    VEIN_NICKEL_CONTRACTS_NON_CLAIMS, VEIN_NICKEL_CONTRACTS_SCHEMA_VERSION,
     VEIN_NICKEL_EQUIVALENCE_NON_CLAIMS, VEIN_NICKEL_EQUIVALENCE_SCHEMA_VERSION,
     VEIN_NICKEL_LANGUAGE, VEIN_PROOF_CERT_JSON_PROJECTION, VEIN_PROOF_CERT_NON_CLAIMS,
     VEIN_PROOF_CERT_REQUIRED_NON_CLAIMS, VEIN_PROOF_CERT_SCHEMA_VERSION,
@@ -281,8 +284,9 @@ pub use vein_audit::{
     VEIN_VALENCE_SCHEMA_VERSION, VeinAuditInput, VeinAuditValidation, VeinExtractionArtifact,
     VeinProofCertInput, VeinProofCertJsonProjection, VeinProofCertReceipt,
     VeinProofCertValenceProjection, VeinSeamFinding, VeinSourceEnvelope, VeinValenceProjection,
-    audit_lean_proof_source, default_vein_proof_cert_non_claims, validate_nickel_equivalence,
-    validate_vein_audit, validate_vein_proof_cert, vein_proof_cert_json_projection,
+    audit_lean_proof_source, build_nickel_contracts_manifest, default_vein_proof_cert_non_claims,
+    validate_nickel_equivalence, validate_vein_audit, validate_vein_proof_cert,
+    vein_proof_cert_json_projection,
 };
 pub use wasm_component::{
     WASM_COMPONENT_ARTIFACT_KIND, WASM_COMPONENT_DESCRIPTOR_SCHEMA,

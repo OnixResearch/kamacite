@@ -16,17 +16,26 @@ mod receipts;
 pub use receipts::{ProofCertArgs, parse_proof_cert_args, run_validate_proof_cert};
 
 use super::{
-    CliError, CliResult, DEFAULT_NICKEL_EVALUATOR_COMMAND, EXIT_FAILURE, EXIT_SUCCESS,
-    NICKEL_COMMAND_EXPORT, NICKEL_FORMAT_JSON, NICKEL_OPTION_FORMAT, next_path,
-    nickel_evaluator_descriptor, read_ambient_path, run_nickel_version,
+    CliError, CliResult, DEFAULT_NICKEL_EVALUATOR_COMMAND, DEFAULT_NICKEL_LIMIT_COMMAND,
+    DEFAULT_NICKEL_SANDBOX_COMMAND, EXIT_FAILURE, EXIT_SUCCESS, NICKEL_COMMAND_EXPORT,
+    NICKEL_FORMAT_JSON, NICKEL_OPTION_FORMAT, next_path, nickel_evaluator_descriptor,
+    read_ambient_path, run_nickel_version,
+};
+use kamacite_cli::nickel_sandbox::{
+    NickelSandboxFile, NickelSandboxRequest, inheritable_sandbox_data_file, resolve_command,
+    run_nickel_sandbox, runtime_closure_paths, validate_enforcement_command_paths,
 };
 use kamacite_core::{
-    Diagnostic, NickelEquivalenceInput, PRESERVES_CANONICAL_CODEC, VEIN_NICKEL_LANGUAGE,
-    VeinAuditInput, VeinAuditValidation, VeinSourceEnvelope, nickel_json_to_preserves,
-    validate_nickel_equivalence, validate_vein_audit,
+    Diagnostic, IdentityDomain, NICKEL_SANDBOX_SOURCE_PATH, NickelContractFileInput,
+    NickelEquivalenceInput, NickelSandboxOutcome, NickelSandboxProfile, PRESERVES_CANONICAL_CODEC,
+    ProjectionIdentity, SourceIdentity, VEIN_NICKEL_LANGUAGE, VeinAuditInput, VeinAuditValidation,
+    VeinSourceEnvelope, build_nickel_contracts_manifest, compute_identity,
+    nickel_json_to_preserves, nickel_sandbox_profile, validate_nickel_equivalence,
+    validate_nickel_sandbox, validate_vein_audit,
 };
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command as ProcessCommand;
 
 /// The admitted Nickel JSON-to-Preserves mapping profile, embedded so the
@@ -48,6 +57,24 @@ pub struct NickelEquivalenceArgs {
     after: PathBuf,
     output: Option<PathBuf>,
     evaluator_command: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExportNickelContractsArgs {
+    files: Vec<PathBuf>,
+    output: Option<PathBuf>,
+    preserves_output: Option<PathBuf>,
+    evaluator_command: PathBuf,
+}
+
+struct SandboxedNickelContext {
+    evaluator_command: PathBuf,
+    evaluator_id: String,
+    evaluator_identity: kamacite_core::WireIdentity,
+    sandbox_command: PathBuf,
+    limit_command: PathBuf,
+    runtime_closure_paths: Vec<PathBuf>,
+    profile: NickelSandboxProfile,
 }
 
 #[derive(Serialize)]
@@ -106,6 +133,43 @@ pub fn parse_nickel_equivalence_args(
         before,
         after,
         output,
+        evaluator_command,
+    })
+}
+
+pub fn parse_nickel_contracts_args(
+    mut args: impl Iterator<Item = String>,
+) -> CliResult<ExportNickelContractsArgs> {
+    let mut files = Vec::new();
+    let mut output = None;
+    let mut preserves_output = None;
+    let mut evaluator_command = PathBuf::from(DEFAULT_NICKEL_EVALUATOR_COMMAND);
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--file" => files.push(next_path(&mut args, "--file")?),
+            "--out" | "--output" => output = Some(next_path(&mut args, flag.as_str())?),
+            "--preserves-out" => {
+                preserves_output = Some(next_path(&mut args, "--preserves-out")?);
+            }
+            "--evaluator-command" => {
+                evaluator_command = next_path(&mut args, "--evaluator-command")?;
+            }
+            unknown => {
+                return Err(CliError(format!(
+                    "unknown export-nickel-contracts argument: {unknown}"
+                )));
+            }
+        }
+    }
+    if files.is_empty() {
+        return Err(CliError(
+            "export-nickel-contracts requires at least one --file PATH".to_string(),
+        ));
+    }
+    Ok(ExportNickelContractsArgs {
+        files,
+        output,
+        preserves_output,
         evaluator_command,
     })
 }
@@ -221,6 +285,297 @@ fn evaluate_nickel_source(
         ))
     })?;
     Ok((envelope, artifact.packed_bytes))
+}
+
+const MAX_CONTRACT_IMPORTS: usize = 64;
+const CONTRACTS_SOURCE_MEMFD: &str = "kamacite-vein-nickel-contract-source";
+const CONTRACTS_IMPORT_MEMFD: &str = "kamacite-vein-nickel-contract-import";
+
+/// Evaluates one or more Nickel contract files inside Kamacite's `nickel_sandbox`,
+/// projecting evaluated JSON values through `nickel_preserves` while binding each
+/// file's source BLAKE3 envelope into a deterministic manifest.
+pub fn run_export_nickel_contracts(args: &ExportNickelContractsArgs) -> CliResult<i32> {
+    let context = prepare_sandboxed_nickel_context(&args.evaluator_command)?;
+    let mut file_inputs = Vec::with_capacity(args.files.len());
+    for path in &args.files {
+        file_inputs.push(evaluate_contract_file_in_sandbox(&context, path)?);
+    }
+    let manifest = build_nickel_contracts_manifest(&context.evaluator_id, file_inputs).map_err(
+        |diagnostics| {
+            let rendered = serde_json::to_string_pretty(&diagnostics)
+                .unwrap_or_else(|error| format!("diagnostic rendering failed: {error}"));
+            CliError(format!("Nickel contracts manifest failed: {rendered}"))
+        },
+    )?;
+    if manifest.passed
+        && let Some(preserves_path) = args.preserves_output.as_deref()
+    {
+        std::fs::write(preserves_path, &manifest.preserves_bytes).map_err(|error| {
+            CliError(format!(
+                "Nickel contracts Preserves write failed for {}: {error}",
+                preserves_path.display()
+            ))
+        })?;
+    }
+    write_json(
+        &manifest,
+        args.output.as_deref(),
+        "Nickel contracts manifest",
+    )?;
+    Ok(if manifest.passed {
+        EXIT_SUCCESS
+    } else {
+        EXIT_FAILURE
+    })
+}
+
+fn prepare_sandboxed_nickel_context(evaluator_arg: &Path) -> CliResult<SandboxedNickelContext> {
+    let evaluator_command = resolve_command(evaluator_arg).map_err(CliError)?;
+    let sandbox_command =
+        resolve_command(Path::new(DEFAULT_NICKEL_SANDBOX_COMMAND)).map_err(CliError)?;
+    let limit_command =
+        resolve_command(Path::new(DEFAULT_NICKEL_LIMIT_COMMAND)).map_err(CliError)?;
+    validate_enforcement_command_paths(&sandbox_command, &limit_command).map_err(CliError)?;
+    let runtime_closure_paths = runtime_closure_paths(&evaluator_command).map_err(CliError)?;
+    let profile = nickel_sandbox_profile()
+        .map_err(|error| CliError(format!("construct Nickel sandbox profile: {error}")))?;
+    let capabilities = profile.admitted_capabilities.clone();
+    let bootstrap_identity = compute_identity(
+        IdentityDomain::Evaluator,
+        evaluator_command.to_string_lossy().as_bytes(),
+    );
+    let version_run = run_nickel_sandbox(NickelSandboxRequest {
+        evaluator_command: evaluator_command.clone(),
+        evaluator_arguments: vec!["--version".to_string()],
+        evaluator_identity: bootstrap_identity,
+        sandbox_command: sandbox_command.clone(),
+        limit_command: limit_command.clone(),
+        runtime_closure_paths: runtime_closure_paths.clone(),
+        source_file: inheritable_sandbox_data_file(CONTRACTS_SOURCE_MEMFD, b"{}\n")
+            .map_err(CliError)?,
+        source_identity: SourceIdentity::compute(b"{}\n").to_wire(),
+        imports: Vec::new(),
+        requested_capabilities: capabilities.clone(),
+        expected_effects: capabilities,
+        profile: profile.clone(),
+    })
+    .map_err(CliError)?;
+    if version_run.evidence.outcome != NickelSandboxOutcome::Success {
+        return Err(CliError(format!(
+            "sandboxed Nickel --version failed with {:?}: {}",
+            version_run.evidence.outcome,
+            String::from_utf8_lossy(&version_run.stderr).trim()
+        )));
+    }
+    let evaluator_id = nickel_evaluator_descriptor(&version_run.stdout)?;
+    let evaluator_identity = compute_identity(IdentityDomain::Evaluator, evaluator_id.as_bytes());
+    Ok(SandboxedNickelContext {
+        evaluator_command,
+        evaluator_id,
+        evaluator_identity,
+        sandbox_command,
+        limit_command,
+        runtime_closure_paths,
+        profile,
+    })
+}
+
+fn evaluate_contract_file_in_sandbox(
+    context: &SandboxedNickelContext,
+    path: &Path,
+) -> CliResult<NickelContractFileInput> {
+    let source_bytes = read_ambient_path(path)?;
+    let source_envelope = VeinSourceEnvelope::from_bytes(
+        path.display().to_string(),
+        VEIN_NICKEL_LANGUAGE,
+        &source_bytes,
+    )
+    .map_err(|error| CliError(format!("source length for {}: {error}", path.display())))?;
+    match eval_contract_bytes_in_sandbox(context, path, &source_bytes) {
+        Ok((json_bytes, preserves_bytes)) => Ok(NickelContractFileInput {
+            source_envelope,
+            evaluated_json_bytes: Some(json_bytes),
+            evaluated_preserves_bytes: Some(preserves_bytes),
+            error: None,
+        }),
+        Err(error) => Ok(NickelContractFileInput {
+            source_envelope,
+            evaluated_json_bytes: None,
+            evaluated_preserves_bytes: None,
+            error: Some(error),
+        }),
+    }
+}
+
+fn eval_contract_bytes_in_sandbox(
+    context: &SandboxedNickelContext,
+    path: &Path,
+    source_bytes: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let imports = collect_relative_nickel_imports(path, source_bytes)?;
+    let capabilities = context.profile.admitted_capabilities.clone();
+    let run = run_nickel_sandbox(NickelSandboxRequest {
+        evaluator_command: context.evaluator_command.clone(),
+        evaluator_arguments: vec![
+            NICKEL_COMMAND_EXPORT.to_string(),
+            NICKEL_SANDBOX_SOURCE_PATH.to_string(),
+            NICKEL_OPTION_FORMAT.to_string(),
+            NICKEL_FORMAT_JSON.to_string(),
+        ],
+        evaluator_identity: context.evaluator_identity.clone(),
+        sandbox_command: context.sandbox_command.clone(),
+        limit_command: context.limit_command.clone(),
+        runtime_closure_paths: context.runtime_closure_paths.clone(),
+        source_file: inheritable_sandbox_data_file(CONTRACTS_SOURCE_MEMFD, source_bytes)?,
+        source_identity: SourceIdentity::compute(source_bytes).to_wire(),
+        imports,
+        requested_capabilities: capabilities.clone(),
+        expected_effects: capabilities.clone(),
+        profile: context.profile.clone(),
+    })?;
+    if run.evidence.outcome != NickelSandboxOutcome::Success {
+        return Err(format!(
+            "sandboxed Nickel export failed for {} ({:?}): {}",
+            path.display(),
+            run.evidence.outcome,
+            String::from_utf8_lossy(&run.stderr).trim()
+        ));
+    }
+    let projection_wire = ProjectionIdentity::compute(&run.stdout).to_wire();
+    let diagnostics = validate_nickel_sandbox(
+        &context.profile,
+        &run.evidence,
+        &capabilities,
+        Some(&projection_wire),
+        Some(&context.evaluator_identity),
+    );
+    if !diagnostics.is_empty() {
+        return Err(format!(
+            "Nickel sandbox evidence validation failed for {}: {diagnostics:?}",
+            path.display()
+        ));
+    }
+    let artifact = nickel_json_to_preserves(
+        &run.stdout,
+        NICKEL_PRESERVES_PROFILE_BYTES,
+        PRESERVES_CANONICAL_CODEC,
+    )
+    .map_err(|error| {
+        format!(
+            "Nickel Preserves projection failed for {}: {error}",
+            path.display()
+        )
+    })?;
+    Ok((run.stdout, artifact.packed_bytes))
+}
+
+fn collect_relative_nickel_imports(
+    source_path: &Path,
+    source_bytes: &[u8],
+) -> Result<Vec<NickelSandboxFile>, String> {
+    let base_dir = source_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut collected: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut queue: VecDeque<(PathBuf, String)> = VecDeque::new();
+    if let Ok(text) = std::str::from_utf8(source_bytes) {
+        queue.push_back((PathBuf::new(), text.to_string()));
+    }
+    while let Some((current_dir, text)) = queue.pop_front() {
+        for raw_import in scan_nickel_import_literals(&text) {
+            let normalized = normalize_relative_import(&current_dir, &raw_import)?;
+            if collected.contains_key(&normalized) {
+                continue;
+            }
+            if collected.len() >= MAX_CONTRACT_IMPORTS {
+                return Err(format!(
+                    "Nickel import closure for {} exceeds {MAX_CONTRACT_IMPORTS} files",
+                    source_path.display()
+                ));
+            }
+            let disk_path = base_dir.join(&normalized);
+            let bytes = std::fs::read(&disk_path).map_err(|error| {
+                format!(
+                    "Nickel import read failed for {}: {error}",
+                    disk_path.display()
+                )
+            })?;
+            if let Ok(nested_text) = std::str::from_utf8(&bytes) {
+                let nested_dir = Path::new(&normalized)
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_default();
+                queue.push_back((nested_dir, nested_text.to_string()));
+            }
+            collected.insert(normalized, bytes);
+        }
+    }
+    collected
+        .into_iter()
+        .map(|(sandbox_path, bytes)| {
+            Ok(NickelSandboxFile {
+                sandbox_path,
+                file: inheritable_sandbox_data_file(CONTRACTS_IMPORT_MEMFD, &bytes)?,
+                identity: SourceIdentity::compute(&bytes).to_wire(),
+            })
+        })
+        .collect()
+}
+
+fn normalize_relative_import(current_dir: &Path, raw: &str) -> Result<String, String> {
+    let joined = current_dir.join(raw);
+    let mut parts = Vec::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(segment) => {
+                let Some(text) = segment.to_str() else {
+                    return Err(format!("Nickel import path is not UTF-8: {raw}"));
+                };
+                parts.push(text.to_string());
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "Nickel import path escapes contract directory: {raw}"
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(format!("Nickel import path is empty: {raw}"));
+    }
+    Ok(parts.join("/"))
+}
+
+fn scan_nickel_import_literals(source: &str) -> Vec<String> {
+    let mut imports = Vec::new();
+    for line in source.lines() {
+        let code = line.split('#').next().unwrap_or("");
+        let mut rest = code;
+        while let Some(pos) = rest.find("import") {
+            let before_ok = pos == 0
+                || !rest.as_bytes()[pos.saturating_sub(1)].is_ascii_alphanumeric()
+                    && rest.as_bytes()[pos.saturating_sub(1)] != b'_';
+            let after = &rest[pos + "import".len()..];
+            let after_ok = after
+                .as_bytes()
+                .first()
+                .is_some_and(|byte| byte.is_ascii_whitespace());
+            if before_ok && after_ok {
+                let trimmed = after.trim_start();
+                if let Some(quoted) = trimmed.strip_prefix('"')
+                    && let Some(end) = quoted.find('"')
+                {
+                    let target = &quoted[..end];
+                    if !target.is_empty() {
+                        imports.push(target.to_string());
+                    }
+                    rest = &quoted[end + 1..];
+                    continue;
+                }
+            }
+            rest = after;
+        }
+    }
+    imports
 }
 
 pub(super) fn write_json<T: Serialize>(

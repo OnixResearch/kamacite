@@ -17,10 +17,10 @@
 
 use kamacite_core::{
     Blake3Hex, IdentityDomain, VEIN_AUDIT_SCHEMA_VERSION, VEIN_BOUNDARY_ROLE, VEIN_LEAN_LANGUAGE,
-    VEIN_PROOF_CERT_JSON_PROJECTION, VEIN_PROOF_CERT_SCHEMA_VERSION,
-    VEIN_PROOF_CERT_VALENCE_SCHEMA_VERSION, VeinAuditInput, VeinExtractionArtifact,
-    VeinProofCertInput, VeinSeamFinding, VeinSourceEnvelope, compute_identity,
-    default_vein_proof_cert_non_claims,
+    VEIN_NICKEL_CONTRACTS_SCHEMA_VERSION, VEIN_PROOF_CERT_JSON_PROJECTION,
+    VEIN_PROOF_CERT_SCHEMA_VERSION, VEIN_PROOF_CERT_VALENCE_SCHEMA_VERSION, VeinAuditInput,
+    VeinExtractionArtifact, VeinProofCertInput, VeinSeamFinding, VeinSourceEnvelope,
+    compute_identity, default_vein_proof_cert_non_claims,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -445,6 +445,7 @@ fn validate_vein_proof_cert_rejects_sorry_custom_axiom_and_overclaims()
         drift_witness_digests: Vec::new(),
         rust_nickel_verified: None,
         rust_nickel_drifted: None,
+        compiler_lab_audit: None,
         non_claims: default_vein_proof_cert_non_claims(),
         semantic_claims: vec!["proves verifier soundness".to_string()],
     };
@@ -651,5 +652,331 @@ fn validate_vein_proof_cert_rejects_empty_and_traversal_logical_paths()
         assert!(!forbidden_out.exists());
         assert!(!forbidden_preserves.exists());
     }
+    Ok(())
+}
+
+#[test]
+fn validate_vein_proof_cert_chains_compiler_lab_audit_and_rejects_mismatch()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = TestDirectory::create("proof-cert-clab")?;
+    let cert_path = directory.write("EquivCerts.lean", VALID_EQUIV_CERTS_LEAN.as_bytes())?;
+    let summary_path = directory.write("vein-consolidate.json", WAVE22_SUMMARY_JSON.as_bytes())?;
+    let cert_blake3 = Blake3Hex::from_bytes(VALID_EQUIV_CERTS_LEAN.as_bytes());
+
+    let audit_json = serde_json::json!({
+        "schema": 1,
+        "kind": "compiler-lab-vein-equiv-report",
+        "passed": true,
+        "axiom_audit_passed": true,
+        "cert_path": "EquivCerts.lean",
+        "cert_blake3": cert_blake3.as_str(),
+        "lean_version": LEAN_VERSION_SAMPLE,
+        "theorem_count": 1,
+        "allowed_axioms": ["propext", "Classical.choice", "Quot.sound"],
+        "kani_status": "skipped"
+    });
+    let audit_bytes = serde_json::to_vec_pretty(&audit_json)?;
+    let expected_audit_blake3 = Blake3Hex::from_bytes(&audit_bytes);
+    let audit_path = directory.write("compiler-lab-audit.json", &audit_bytes)?;
+
+    let baseline_out = directory.path.join("baseline.json");
+    let baseline = run(
+        &directory.path,
+        &[
+            "validate-vein-proof-cert",
+            "--cert",
+            &cert_path.to_string_lossy(),
+            "--summary",
+            &summary_path.to_string_lossy(),
+            "--lean-version",
+            LEAN_VERSION_SAMPLE,
+            "--out",
+            &baseline_out.to_string_lossy(),
+        ],
+    )?;
+    assert!(baseline.status.success(), "{}", output_text(&baseline));
+    let baseline_report: serde_json::Value = serde_json::from_slice(&fs::read(&baseline_out)?)?;
+    assert!(
+        baseline_report["receipt"]
+            .get("compiler_lab_audit")
+            .is_none()
+    );
+
+    let chained_out = directory.path.join("chained.json");
+    let chained_preserves = directory.path.join("chained.preserves");
+    let chained = run(
+        &directory.path,
+        &[
+            "validate-vein-proof-cert",
+            "--cert",
+            &cert_path.to_string_lossy(),
+            "--summary",
+            &summary_path.to_string_lossy(),
+            "--lean-version",
+            LEAN_VERSION_SAMPLE,
+            "--compiler-lab-audit",
+            &audit_path.to_string_lossy(),
+            "--out",
+            &chained_out.to_string_lossy(),
+            "--preserves-out",
+            &chained_preserves.to_string_lossy(),
+        ],
+    )?;
+    assert!(chained.status.success(), "{}", output_text(&chained));
+    let chained_report: serde_json::Value = serde_json::from_slice(&fs::read(&chained_out)?)?;
+    assert_eq!(chained_report["passed"], true);
+    let preserves_bytes = fs::read(&chained_preserves)?;
+    let receipt_identity = compute_identity(IdentityDomain::Receipt, &preserves_bytes);
+    assert_eq!(
+        chained_report["receipt"]["receipt_identity"]["hex"],
+        receipt_identity.hex.as_str()
+    );
+    assert_ne!(
+        chained_report["receipt"]["receipt_identity"],
+        baseline_report["receipt"]["receipt_identity"]
+    );
+    for section in ["receipt", "json_projection"] {
+        let audit_node = &chained_report[section]["compiler_lab_audit"];
+        assert_eq!(audit_node["audit_blake3"], expected_audit_blake3.as_str());
+        assert_eq!(audit_node["cert_blake3"], cert_blake3.as_str());
+        assert_eq!(audit_node["lean_version"], LEAN_VERSION_SAMPLE);
+        assert_eq!(audit_node["theorem_count"], 1);
+        assert_eq!(
+            audit_node["allowed_axioms"],
+            serde_json::json!(["propext", "Classical.choice", "Quot.sound"])
+        );
+        assert_eq!(audit_node["kani_status"], "skipped");
+    }
+
+    // Negative: mismatched cert_blake3 must fail closed and not write preserves.
+    let bad_cert_hash = Blake3Hex::from_bytes(b"tampered EquivCerts.lean bytes");
+    let mismatch_audit = serde_json::json!({
+        "passed": true,
+        "axiom_audit_passed": true,
+        "cert_blake3": bad_cert_hash.as_str(),
+        "lean_version": LEAN_VERSION_SAMPLE,
+        "theorem_count": 1,
+        "allowed_axioms": ["propext", "Classical.choice", "Quot.sound"],
+        "kani_status": "skipped"
+    });
+    let mismatch_path = directory.write(
+        "mismatch-audit.json",
+        &serde_json::to_vec_pretty(&mismatch_audit)?,
+    )?;
+    let forbidden_preserves = directory.path.join("mismatch.preserves");
+    let mismatch_run = run(
+        &directory.path,
+        &[
+            "validate-vein-proof-cert",
+            "--cert",
+            &cert_path.to_string_lossy(),
+            "--summary",
+            &summary_path.to_string_lossy(),
+            "--lean-version",
+            LEAN_VERSION_SAMPLE,
+            "--compiler-lab-audit",
+            &mismatch_path.to_string_lossy(),
+            "--preserves-out",
+            &forbidden_preserves.to_string_lossy(),
+        ],
+    )?;
+    assert!(
+        !mismatch_run.status.success(),
+        "{}",
+        output_text(&mismatch_run)
+    );
+    assert!(!forbidden_preserves.exists());
+    let mismatch_report: serde_json::Value = serde_json::from_slice(&mismatch_run.stdout)?;
+    assert_eq!(mismatch_report["passed"], false);
+    assert!(
+        mismatch_report["diagnostics"]
+            .as_array()
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item["field"] == "vein.proof_cert.compiler_lab_audit.cert_blake3")
+            })
+    );
+
+    // Negative: failed axiom audit must fail closed.
+    let failed_audit = serde_json::json!({
+        "passed": false,
+        "axiom_audit_passed": false,
+        "cert_blake3": cert_blake3.as_str(),
+        "lean_version": LEAN_VERSION_SAMPLE,
+        "theorem_count": 1,
+        "allowed_axioms": ["propext", "Classical.choice", "Quot.sound"],
+        "kani_status": "skipped"
+    });
+    let failed_path = directory.write(
+        "failed-audit.json",
+        &serde_json::to_vec_pretty(&failed_audit)?,
+    )?;
+    let failed_run = run(
+        &directory.path,
+        &[
+            "validate-vein-proof-cert",
+            "--cert",
+            &cert_path.to_string_lossy(),
+            "--summary",
+            &summary_path.to_string_lossy(),
+            "--lean-version",
+            LEAN_VERSION_SAMPLE,
+            "--compiler-lab-audit",
+            &failed_path.to_string_lossy(),
+        ],
+    )?;
+    assert!(!failed_run.status.success(), "{}", output_text(&failed_run));
+    let failed_report: serde_json::Value = serde_json::from_slice(&failed_run.stdout)?;
+    assert_eq!(failed_report["passed"], false);
+    assert!(
+        failed_report["diagnostics"]
+            .as_array()
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item["field"] == "vein.proof_cert.compiler_lab_audit.axiom_audit_passed"
+                })
+            })
+    );
+    Ok(())
+}
+
+#[test]
+fn export_nickel_contracts_resolves_imports_merges_and_let_bound_regexes()
+-> Result<(), Box<dyn std::error::Error>> {
+    const SHARED_PATTERNS: &str = "\
+let sha_re = \"^[0-9a-f]{64}$\" in\n\
+{\n\
+  Sha256Hex = { pattern = sha_re, byte_len = 32 },\n\
+}\n";
+    const MAIN_CONTRACTS: &str = "\
+let shared = import \"./shared_patterns.ncl\" in\n\
+let slug_re = \"^[a-z0-9-]+$\" in\n\
+{\n\
+  Slug = { regex = slug_re },\n\
+} & shared\n";
+    const SECOND_CONTRACTS: &str = "{ port = 8080 }\n";
+    const BROKEN_CONTRACTS: &str = "let x = unknown_symbol in { a = x }\n";
+
+    let directory = TestDirectory::create("nickel-contracts")?;
+    directory.write("shared_patterns.ncl", SHARED_PATTERNS.as_bytes())?;
+    directory.write("main.ncl", MAIN_CONTRACTS.as_bytes())?;
+    directory.write("second.ncl", SECOND_CONTRACTS.as_bytes())?;
+    directory.write("broken.ncl", BROKEN_CONTRACTS.as_bytes())?;
+
+    let out_a = directory.path.join("manifest-a.json");
+    let out_b = directory.path.join("manifest-b.json");
+    let preserves_a = directory.path.join("manifest-a.preserves");
+    let preserves_b = directory.path.join("manifest-b.preserves");
+
+    let run_a = run(
+        &directory.path,
+        &[
+            "export-nickel-contracts",
+            "--file",
+            "main.ncl",
+            "--file",
+            "second.ncl",
+            "--out",
+            &out_a.to_string_lossy(),
+            "--preserves-out",
+            &preserves_a.to_string_lossy(),
+        ],
+    )?;
+    assert!(run_a.status.success(), "{}", output_text(&run_a));
+
+    // Reversed --file order must yield byte-identical JSON and Preserves output.
+    let run_b = run(
+        &directory.path,
+        &[
+            "export-nickel-contracts",
+            "--file",
+            "second.ncl",
+            "--file",
+            "main.ncl",
+            "--out",
+            &out_b.to_string_lossy(),
+            "--preserves-out",
+            &preserves_b.to_string_lossy(),
+        ],
+    )?;
+    assert!(run_b.status.success(), "{}", output_text(&run_b));
+
+    let json_a = fs::read(&out_a)?;
+    let json_b = fs::read(&out_b)?;
+    assert_eq!(json_a, json_b);
+    let preserves_bytes = fs::read(&preserves_a)?;
+    assert_eq!(preserves_bytes, fs::read(&preserves_b)?);
+
+    let manifest: serde_json::Value = serde_json::from_slice(&json_a)?;
+    assert_eq!(
+        manifest["schema_version"],
+        VEIN_NICKEL_CONTRACTS_SCHEMA_VERSION
+    );
+    assert_eq!(manifest["passed"], true);
+    assert_eq!(
+        manifest["manifest_identity"]["hex"],
+        compute_identity(IdentityDomain::Receipt, &preserves_bytes)
+            .hex
+            .as_str()
+    );
+    let main_entry = &manifest["files"][0];
+    assert_eq!(main_entry["source_envelope"]["path"], "main.ncl");
+    assert_eq!(
+        main_entry["source_envelope"]["source_identity"]["hex"],
+        compute_identity(IdentityDomain::Source, MAIN_CONTRACTS.as_bytes())
+            .hex
+            .as_str()
+    );
+    assert_eq!(
+        main_entry["evaluated_value"]["Sha256Hex"]["pattern"],
+        "^[0-9a-f]{64}$"
+    );
+    assert_eq!(
+        main_entry["evaluated_value"]["Slug"]["regex"],
+        "^[a-z0-9-]+$"
+    );
+    let bindings = main_entry["bindings"]
+        .as_array()
+        .ok_or("expected bindings array")?;
+    assert_eq!(bindings.len(), 2);
+    assert_eq!(bindings[0]["name"], "Sha256Hex");
+    assert_eq!(
+        bindings[0]["regex_patterns"],
+        serde_json::json!(["^[0-9a-f]{64}$"])
+    );
+    assert_eq!(bindings[1]["name"], "Slug");
+    assert_eq!(
+        bindings[1]["regex_patterns"],
+        serde_json::json!(["^[a-z0-9-]+$"])
+    );
+
+    // Negative: broken Nickel file returns structured error and exits non-zero.
+    let forbidden_preserves = directory.path.join("broken.preserves");
+    let broken_run = run(
+        &directory.path,
+        &[
+            "export-nickel-contracts",
+            "--file",
+            "broken.ncl",
+            "--preserves-out",
+            &forbidden_preserves.to_string_lossy(),
+        ],
+    )?;
+    assert!(!broken_run.status.success(), "{}", output_text(&broken_run));
+    assert!(!forbidden_preserves.exists());
+    let broken_manifest: serde_json::Value = serde_json::from_slice(&broken_run.stdout)?;
+    assert_eq!(broken_manifest["passed"], false);
+    assert_eq!(
+        broken_manifest["files"][0]["source_envelope"]["source_identity"]["hex"],
+        compute_identity(IdentityDomain::Source, BROKEN_CONTRACTS.as_bytes())
+            .hex
+            .as_str()
+    );
+    assert!(
+        broken_manifest["files"][0]["error"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty())
+    );
     Ok(())
 }

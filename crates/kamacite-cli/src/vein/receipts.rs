@@ -15,8 +15,9 @@ use super::super::{
 };
 use super::write_json;
 use kamacite_core::{
-    Blake3Hex, Diagnostic, VEIN_LEAN_LANGUAGE, VEIN_PROOF_CERT_SCHEMA_VERSION, VeinProofCertInput,
-    VeinProofCertJsonProjection, VeinProofCertReceipt, VeinSourceEnvelope, audit_lean_proof_source,
+    Blake3Hex, CompilerLabAuditInput, Diagnostic, VEIN_LEAN_LANGUAGE,
+    VEIN_PROOF_CERT_SCHEMA_VERSION, VeinProofCertInput, VeinProofCertJsonProjection,
+    VeinProofCertReceipt, VeinSourceEnvelope, audit_lean_proof_source,
     default_vein_proof_cert_non_claims, validate_vein_proof_cert, vein_proof_cert_json_projection,
 };
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,7 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Clone, Debug)]
 pub struct ProofCertArgs {
     source: ProofCertSource,
+    compiler_lab_audit: Option<PathBuf>,
     output: Option<PathBuf>,
     preserves_output: Option<PathBuf>,
 }
@@ -85,6 +87,22 @@ struct SummaryDriftFinding {
     full_input_witness: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct CompilerLabAuditReport {
+    passed: bool,
+    axiom_audit_passed: bool,
+    #[serde(default)]
+    cert_blake3: Option<Blake3Hex>,
+    #[serde(default)]
+    lean_version: Option<String>,
+    #[serde(default)]
+    theorem_count: u64,
+    #[serde(default)]
+    allowed_axioms: Vec<String>,
+    #[serde(default)]
+    kani_status: String,
+}
+
 struct RawProofCertFlags {
     input: Option<PathBuf>,
     cert: Option<PathBuf>,
@@ -108,6 +126,7 @@ pub fn parse_proof_cert_args(mut args: impl Iterator<Item = String>) -> CliResul
         summary: None,
         lean_version: None,
     };
+    let mut compiler_lab_audit = None;
     let mut output = None;
     let mut preserves_output = None;
     while let Some(flag) = args.next() {
@@ -122,6 +141,9 @@ pub fn parse_proof_cert_args(mut args: impl Iterator<Item = String>) -> CliResul
             }
             "--summary" => raw.summary = Some(next_path(&mut args, "--summary")?),
             "--lean-version" => raw.lean_version = Some(next_value(&mut args, "--lean-version")?),
+            "--compiler-lab-audit" => {
+                compiler_lab_audit = Some(next_path(&mut args, "--compiler-lab-audit")?);
+            }
             "--out" | "--output" => output = Some(next_path(&mut args, flag.as_str())?),
             "--preserves-out" => {
                 preserves_output = Some(next_path(&mut args, "--preserves-out")?);
@@ -136,6 +158,7 @@ pub fn parse_proof_cert_args(mut args: impl Iterator<Item = String>) -> CliResul
     let source = resolve_proof_cert_source(raw)?;
     Ok(ProofCertArgs {
         source,
+        compiler_lab_audit,
         output,
         preserves_output,
     })
@@ -203,7 +226,10 @@ fn resolve_proof_cert_source(raw: RawProofCertFlags) -> CliResult<ProofCertSourc
 }
 
 pub fn run_validate_proof_cert(args: &ProofCertArgs) -> CliResult<i32> {
-    let input = load_proof_cert_input(&args.source)?;
+    let mut input = load_proof_cert_input(&args.source)?;
+    if let Some(audit_path) = args.compiler_lab_audit.as_deref() {
+        input.compiler_lab_audit = Some(load_compiler_lab_audit(audit_path)?);
+    }
     let report = match validate_vein_proof_cert(&input) {
         Ok(receipt) => {
             write_optional_preserves(args.preserves_output.as_deref(), &receipt.preserves_bytes)?;
@@ -318,8 +344,30 @@ fn build_input_from_cert_and_summary(paths: CertSummaryPaths<'_>) -> CliResult<V
         drift_witness_digests,
         rust_nickel_verified: summary.rust_nickel_verified,
         rust_nickel_drifted: summary.rust_nickel_drifted,
+        compiler_lab_audit: None,
         non_claims,
         semantic_claims: summary.semantic_claims,
+    })
+}
+
+fn load_compiler_lab_audit(path: &Path) -> CliResult<CompilerLabAuditInput> {
+    let bytes = read_ambient_path(path)?;
+    let audit_blake3 = Blake3Hex::from_bytes(&bytes);
+    let report: CompilerLabAuditReport = serde_json::from_slice(&bytes).map_err(|error| {
+        CliError(format!(
+            "compiler-lab audit report parse failed for {}: {error}",
+            path.display()
+        ))
+    })?;
+    Ok(CompilerLabAuditInput {
+        passed: report.passed,
+        axiom_audit_passed: report.axiom_audit_passed,
+        audit_blake3,
+        cert_blake3: report.cert_blake3,
+        lean_version: report.lean_version.unwrap_or_default(),
+        theorem_count: report.theorem_count,
+        allowed_axioms: report.allowed_axioms,
+        kani_status: report.kani_status,
     })
 }
 
