@@ -58,8 +58,7 @@ mod spacewasm_valence;
 mod steel_execution;
 #[path = "valence/export.rs"]
 mod valence_export;
-#[path = "vein/audit.rs"]
-mod vein_audit;
+pub mod vein;
 #[path = "wasm/component.rs"]
 mod wasm_component;
 #[path = "wasm/component/valence.rs"]
@@ -271,7 +270,7 @@ pub use valence_export::{
     ValenceReceiptExportResult, ValidatedValenceExportConformance, admit_valence_conformance,
     export_identity_key, export_valence_receipt, valence_conformance_identity,
 };
-pub use vein_audit::{
+pub use vein::audit::{
     CompilerLabAuditEvidence, CompilerLabAuditInput, EvaluatedNickelContractFile,
     LeanProofSoundnessAudit, NickelContractBinding, NickelContractFileInput,
     NickelContractsManifest, NickelEquivalenceInput, NickelEquivalenceReceipt,
@@ -287,6 +286,24 @@ pub use vein_audit::{
     audit_lean_proof_source, build_nickel_contracts_manifest, default_vein_proof_cert_non_claims,
     validate_nickel_equivalence, validate_vein_audit, validate_vein_proof_cert,
     vein_proof_cert_json_projection,
+};
+pub use vein::semantic_cutoff::{
+    CtGateViolation, E_CERT_METADATA_INVALID, E_CT_GATE_VIOLATION, E_MANTLE_CAS_REUSE_INVALID,
+    E_OCTET_DIFF_GATE_FAILED, E_RECIPE_DIGEST_MISMATCH, E_RECIPE_INVALID_PAYLOAD,
+    E_RECIPE_STALE_CALLER_CONTRACT, E_RECIPE_UNPROVED_RULE, E_RECIPE_UNSUPPORTED_SCHEMA,
+    E_SEMANTIC_CUTOFF_MISMATCH, E_VERMILION_AXIOM_CEILING, E_VERMILION_OBLIGATION_INVALID,
+    MAX_AXIOMS_PER_RECEIPT, MAX_RECIPE_PARAMS_JSON_BYTES, MAX_RECIPE_RULE_HASHES,
+    MAX_VERMILION_OBLIGATIONS, MantleCasReuseBinding, NOBLE_RECIPE_DIGEST_DOMAIN_V1,
+    NOBLE_RECIPE_SCHEMA_V1, NSSA_ALPHA_CANON_DIGEST_DOMAIN_V1, NobleRecipeV1, NobleRecipeV1Params,
+    NobleRewriteTraceSemReceipt, OctetDiffGateReceipt, RecipeLayerIdentity, RecipeTransformKind,
+    SEMANTIC_CUTOFF_CERT_NON_CLAIMS, SEMANTIC_CUTOFF_CERT_ROOT_LABEL,
+    SEMANTIC_CUTOFF_CERT_SCHEMA_VERSION, SEMANTIC_CUTOFF_PROOF_FAIL, SEMANTIC_CUTOFF_PROOF_PASS,
+    SemanticCutoffCertInput, SemanticCutoffCertV1, SemanticCutoffDecision,
+    SemanticCutoffProofStatus, SemanticCutoffRejection, VERMILION_ALLOWED_AXIOMS,
+    VERMILION_FORBIDDEN_AXIOM_MARKERS, VermilionObligationReceipt, admit_semantic_cutoff_cert,
+    alpha_normalize_nssa_source, check_vermilion_axiom_ceiling, compute_alpha_canonical_ssa_blake3,
+    default_semantic_cutoff_non_claims, evaluate_semantic_cutoff_cert,
+    evaluate_semantic_early_cutoff, verify_semantic_cutoff_cert_integrity,
 };
 pub use wasm_component::{
     WASM_COMPONENT_ARTIFACT_KIND, WASM_COMPONENT_DESCRIPTOR_SCHEMA,
