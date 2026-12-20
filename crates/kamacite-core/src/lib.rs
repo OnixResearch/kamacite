@@ -59,6 +59,7 @@ mod steel_execution;
 #[path = "valence/export.rs"]
 mod valence_export;
 pub mod vein;
+pub use vein::envelope as vein_envelope;
 #[path = "wasm/component.rs"]
 mod wasm_component;
 #[path = "wasm/component/valence.rs"]

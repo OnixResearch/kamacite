@@ -980,3 +980,103 @@ let slug_re = \"^[a-z0-9-]+$\" in\n\
     );
     Ok(())
 }
+
+#[test]
+fn export_nickel_contracts_hybrid_from_predicate_works_without_evaluator_command()
+-> Result<(), Box<dyn std::error::Error>> {
+    const BASE_NCL: &str = "\
+{\n\
+  hex_pat = \"^[0-9a-f]{64}$\",\n\
+  slug_pat = \"^[a-z0-9-]+$\",\n\
+}\n";
+    const CONTRACTS_NCL: &str = "\
+let base = import \"./base.ncl\" in\n\
+{\n\
+  Blake3Digest = std.contract.from_predicate (fun s => std.string.is_match base.hex_pat s),\n\
+  PipedSlug = std.contract.from_predicate (fun s => s |> std.string.is_match base.slug_pat),\n\
+  Port = 8080,\n\
+}\n";
+
+    let directory = TestDirectory::create("nickel-hybrid-predicate")?;
+    directory.write("base.ncl", BASE_NCL.as_bytes())?;
+    directory.write("contracts.ncl", CONTRACTS_NCL.as_bytes())?;
+
+    let out_json = directory.path.join("manifest.json");
+    let out_preserves = directory.path.join("manifest.preserves");
+    let output = run(
+        &directory.path,
+        &[
+            "export-nickel-contracts",
+            "--file",
+            "contracts.ncl",
+            "--out",
+            &out_json.to_string_lossy(),
+            "--preserves-out",
+            &out_preserves.to_string_lossy(),
+        ],
+    )?;
+    assert!(output.status.success(), "{}", output_text(&output));
+
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(&out_json)?)?;
+    let preserves_bytes = fs::read(&out_preserves)?;
+    assert_eq!(
+        manifest["schema_version"],
+        VEIN_NICKEL_CONTRACTS_SCHEMA_VERSION
+    );
+    assert_eq!(manifest["passed"], true);
+    assert_eq!(
+        manifest["manifest_identity"]["hex"],
+        compute_identity(IdentityDomain::Receipt, &preserves_bytes)
+            .hex
+            .as_str()
+    );
+
+    let file_entry = &manifest["files"][0];
+    assert_eq!(file_entry["source_envelope"]["path"], "contracts.ncl");
+    assert_eq!(
+        file_entry["source_envelope"]["source_identity"]["hex"],
+        compute_identity(IdentityDomain::Source, CONTRACTS_NCL.as_bytes())
+            .hex
+            .as_str()
+    );
+    assert_eq!(
+        file_entry["evaluated_value"]["Blake3Digest"],
+        "^[0-9a-f]{64}$"
+    );
+    assert_eq!(file_entry["evaluated_value"]["PipedSlug"], "^[a-z0-9-]+$");
+    assert_eq!(file_entry["evaluated_value"]["Port"], 8080);
+
+    let bindings = file_entry["bindings"]
+        .as_array()
+        .ok_or("expected bindings array")?;
+    assert_eq!(bindings.len(), 3);
+    assert_eq!(bindings[0]["name"], "Blake3Digest");
+    assert_eq!(
+        bindings[0]["regex_patterns"],
+        serde_json::json!(["^[0-9a-f]{64}$"])
+    );
+    assert_eq!(bindings[1]["name"], "PipedSlug");
+    assert_eq!(
+        bindings[1]["regex_patterns"],
+        serde_json::json!(["^[a-z0-9-]+$"])
+    );
+    assert_eq!(bindings[2]["name"], "Port");
+
+    // Negative: explicit --evaluator-command retains highest priority and fails closed.
+    let explicit_missing = run(
+        &directory.path,
+        &[
+            "export-nickel-contracts",
+            "--evaluator-command",
+            "/nonexistent/kamacite-missing-nickel",
+            "--file",
+            "contracts.ncl",
+        ],
+    )?;
+    assert!(
+        !explicit_missing.status.success(),
+        "{}",
+        output_text(&explicit_missing)
+    );
+    Ok(())
+}

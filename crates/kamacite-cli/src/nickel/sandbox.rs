@@ -55,6 +55,13 @@ const SANDBOX_STORE_OBJECT_MARKER: &str = "-bubblewrap-";
 const LIMIT_EXECUTABLE_NAME: &str = "prlimit";
 const LIMIT_STORE_OBJECT_MARKER: &str = "-util-linux-";
 const NIX_BINARY_DIRECTORY_NAME: &str = "bin";
+pub const KAMACITE_DEFAULT_NICKEL_BIN_ENV: &str = "KAMACITE_DEFAULT_NICKEL_BIN";
+const BUILD_TIME_DEFAULT_NICKEL_BIN: Option<&str> = option_env!("KAMACITE_DEFAULT_NICKEL_BIN");
+const DEFAULT_NICKEL_BINARY_NAME: &str = "nickel";
+const CURRENT_SYSTEM_SW_NICKEL_PATH: &str = "/run/current-system/sw/bin/nickel";
+const NICKEL_STORE_NAME_MARKER: &str = "-nickel-";
+const EXCLUDED_NICKEL_STORE_SUFFIXES: &[&str] = &["-doc", "-man", "-dev"];
+const NIX_STORE_HASH_PREFIX_BYTES: usize = 33;
 const TIMEOUT_DIAGNOSTIC: &[u8] = b"timeout";
 const RESOURCE_LIMIT_DIAGNOSTIC: &[u8] = b"resource-limit";
 const OUTPUT_LIMIT_DIAGNOSTIC: &[u8] = b"output-limit";
@@ -105,6 +112,176 @@ pub fn resolve_command(command: &Path) -> Result<PathBuf, String> {
         }
     }
     Err(format!("command {} is unavailable", command.display()))
+}
+
+/// Resolves the Nickel evaluator binary deterministically.
+///
+/// Priority order:
+/// 0. Explicit `--evaluator-command <PATH>` (fails closed if invalid).
+/// 1. `KAMACITE_DEFAULT_NICKEL_BIN` runtime env var (or build-time pin) if executable.
+/// 2. `PATH` lookup for `nickel`.
+/// 3. `~/.nix-profile/bin/nickel`, `/etc/profiles/per-user/$USER/bin/nickel`,
+///    `/run/current-system/sw/bin/nickel`.
+/// 4. Deterministic sorted scan of `/nix/store/*-nickel-*/bin/nickel`
+///    (excluding `-doc`/`-man`/`-dev`, selecting newest deterministically).
+pub fn resolve_nickel_evaluator(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(command) = explicit {
+        return resolve_command(command);
+    }
+    if let Some(env_path) = std::env::var_os(KAMACITE_DEFAULT_NICKEL_BIN_ENV)
+        && !env_path.is_empty()
+        && let Some(resolved) = resolve_executable_candidate(Path::new(&env_path))
+    {
+        return Ok(resolved);
+    }
+    if let Some(pinned) = BUILD_TIME_DEFAULT_NICKEL_BIN
+        && !pinned.is_empty()
+        && let Some(resolved) = resolve_executable_candidate(Path::new(pinned))
+    {
+        return Ok(resolved);
+    }
+    if let Ok(resolved) = resolve_command(Path::new(DEFAULT_NICKEL_BINARY_NAME))
+        && is_executable_file(&resolved)
+    {
+        return Ok(resolved);
+    }
+    for candidate in profile_nickel_candidates() {
+        if let Some(resolved) = resolve_executable_candidate(&candidate) {
+            return Ok(resolved);
+        }
+    }
+    let store_candidates = scan_nix_store_nickel_binaries();
+    if let Some(selected) = select_newest_nickel_store_binary(&store_candidates)
+        && let Some(resolved) = resolve_executable_candidate(&selected)
+    {
+        return Ok(resolved);
+    }
+    Err(format!(
+        "command {DEFAULT_NICKEL_BINARY_NAME} is unavailable \
+         (checked {KAMACITE_DEFAULT_NICKEL_BIN_ENV}, PATH, NixOS profiles, and {NIX_STORE_ROOT}/*{NICKEL_STORE_NAME_MARKER}*/bin/{DEFAULT_NICKEL_BINARY_NAME})"
+    ))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (metadata.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_executable_candidate(path: &Path) -> Option<PathBuf> {
+    if !is_executable_file(path) {
+        return None;
+    }
+    std::fs::canonicalize(path).ok()
+}
+
+fn profile_nickel_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(3);
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        candidates.push(
+            PathBuf::from(home)
+                .join(".nix-profile")
+                .join(NIX_BINARY_DIRECTORY_NAME)
+                .join(DEFAULT_NICKEL_BINARY_NAME),
+        );
+    }
+    if let Some(user) = std::env::var_os("USER")
+        && !user.is_empty()
+    {
+        candidates.push(
+            PathBuf::from("/etc/profiles/per-user")
+                .join(user)
+                .join(NIX_BINARY_DIRECTORY_NAME)
+                .join(DEFAULT_NICKEL_BINARY_NAME),
+        );
+    }
+    candidates.push(PathBuf::from(CURRENT_SYSTEM_SW_NICKEL_PATH));
+    candidates
+}
+
+fn scan_nix_store_nickel_binaries() -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(NIX_STORE_ROOT) else {
+        return Vec::new();
+    };
+    let mut candidates = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !is_admitted_nickel_store_dir(name) {
+            continue;
+        }
+        let binary = entry
+            .path()
+            .join(NIX_BINARY_DIRECTORY_NAME)
+            .join(DEFAULT_NICKEL_BINARY_NAME);
+        if is_executable_file(&binary) {
+            candidates.push(binary);
+        }
+    }
+    candidates.sort();
+    candidates
+}
+
+fn is_admitted_nickel_store_dir(store_name: &str) -> bool {
+    store_name.contains(NICKEL_STORE_NAME_MARKER)
+        && !EXCLUDED_NICKEL_STORE_SUFFIXES
+            .iter()
+            .any(|suffix| store_name.ends_with(suffix))
+}
+
+fn select_newest_nickel_store_binary(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .filter_map(|path| nickel_store_sort_key(path).map(|key| (key, path)))
+        .max_by(|(left_key, _), (right_key, _)| left_key.cmp(right_key))
+        .map(|(_, path)| path.clone())
+}
+
+fn nickel_store_sort_key(path: &Path) -> Option<(bool, Vec<u64>, String)> {
+    let store_name = path.parent()?.parent()?.file_name()?.to_str()?;
+    if !is_admitted_nickel_store_dir(store_name) {
+        return None;
+    }
+    let package_name = store_name
+        .get(NIX_STORE_HASH_PREFIX_BYTES..)
+        .unwrap_or(store_name);
+    let is_canonical_nickel_pkg = package_name
+        .strip_prefix("nickel-")
+        .is_some_and(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_digit));
+    let version = parse_trailing_version(package_name);
+    Some((is_canonical_nickel_pkg, version, store_name.to_string()))
+}
+
+fn parse_trailing_version(package_name: &str) -> Vec<u64> {
+    let Some(version_segment) = package_name.rsplit('-').next() else {
+        return Vec::new();
+    };
+    let mut parts = Vec::new();
+    for component in version_segment.split('.') {
+        let digits: String = component.chars().take_while(char::is_ascii_digit).collect();
+        if let Ok(value) = digits.parse::<u64>() {
+            parts.push(value);
+        } else {
+            break;
+        }
+    }
+    parts
 }
 
 pub fn validate_enforcement_command_paths(
@@ -729,5 +906,35 @@ mod tests {
             classify_outcome(false, false, Some(SIGNAL_EXIT_CODE_BASE), 0, 0, &profile,),
             NickelSandboxOutcome::ResourceLimit
         );
+    }
+
+    #[test]
+    fn nix_store_nickel_selection_excludes_doc_man_dev_and_picks_newest_deterministically() {
+        let candidates = vec![
+            PathBuf::from("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nickel-1.16.0/bin/nickel"),
+            PathBuf::from(
+                "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nickel-1.19.0-doc/bin/nickel",
+            ),
+            PathBuf::from(
+                "/nix/store/cccccccccccccccccccccccccccccccc-nickel-1.19.0-man/bin/nickel",
+            ),
+            PathBuf::from(
+                "/nix/store/dddddddddddddddddddddddddddddddd-nickel-1.19.0-dev/bin/nickel",
+            ),
+            PathBuf::from(
+                "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-workday-nickel-runtime-1.20.0/bin/nickel",
+            ),
+            PathBuf::from("/nix/store/ffffffffffffffffffffffffffffffff-nickel-1.18.0/bin/nickel"),
+            PathBuf::from("/nix/store/11111111111111111111111111111111-nickel-1.9.0/bin/nickel"),
+        ];
+        let mut reversed = candidates.clone();
+        reversed.reverse();
+        let expected =
+            PathBuf::from("/nix/store/ffffffffffffffffffffffffffffffff-nickel-1.18.0/bin/nickel");
+        assert_eq!(
+            select_newest_nickel_store_binary(&candidates),
+            Some(expected.clone())
+        );
+        assert_eq!(select_newest_nickel_store_binary(&reversed), Some(expected));
     }
 }
