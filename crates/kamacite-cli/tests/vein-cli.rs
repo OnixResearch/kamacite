@@ -16,12 +16,14 @@
 )]
 
 use kamacite_core::{
-    Blake3Hex, DOMAIN_TYPES_CODEGEN_SCHEMA_VERSION, DOMAIN_TYPES_LEAN_FILE, DOMAIN_TYPES_RUST_FILE,
-    DOMAIN_TYPES_TS_FILE, IdentityDomain, VEIN_AUDIT_SCHEMA_VERSION, VEIN_BOUNDARY_ROLE,
-    VEIN_LEAN_LANGUAGE, VEIN_NICKEL_CONTRACTS_SCHEMA_VERSION, VEIN_PROOF_CERT_JSON_PROJECTION,
+    Blake3Hex, DOMAIN_TYPES_CODEGEN_SCHEMA_VERSION, DOMAIN_TYPES_CRATE_LEAN_FILE,
+    DOMAIN_TYPES_CRATE_LIB_FILE, DOMAIN_TYPES_CRATE_MANIFEST_FILE, DOMAIN_TYPES_CRATE_TS_FILE,
+    DOMAIN_TYPES_LEAN_FILE, DOMAIN_TYPES_RUST_FILE, DOMAIN_TYPES_TS_FILE, IdentityDomain,
+    VEIN_AUDIT_SCHEMA_VERSION, VEIN_BOUNDARY_ROLE, VEIN_LEAN_LANGUAGE,
+    VEIN_NICKEL_CONTRACTS_SCHEMA_VERSION, VEIN_PROOF_CERT_JSON_PROJECTION,
     VEIN_PROOF_CERT_SCHEMA_VERSION, VEIN_PROOF_CERT_VALENCE_SCHEMA_VERSION, VeinAuditInput,
     VeinExtractionArtifact, VeinProofCertInput, VeinSeamFinding, VeinSourceEnvelope,
-    compute_identity, default_vein_proof_cert_non_claims,
+    audit_lean_proof_source, compute_identity, default_vein_proof_cert_non_claims,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1306,5 +1308,167 @@ fn generate_domain_types_fails_closed_on_unsupported_regex()
             .as_array()
             .is_some_and(|items| !items.is_empty())
     );
+    Ok(())
+}
+
+#[test]
+fn generate_domain_types_emit_crate_multi_segment_compiles_and_verifies_in_lean()
+-> Result<(), Box<dyn std::error::Error>> {
+    const FLEET_CONTRACTS_NCL: &str = "\
+{\n\
+  Blake3Hex = std.contract.from_predicate (fun s => std.string.is_match \"^[0-9a-f]{64}$\" s),\n\
+  B3Digest = std.contract.from_predicate (fun s => std.string.is_match \"^b3:[0-9a-f]{64}$\" s),\n\
+  StableId = std.contract.from_predicate (fun s => std.string.is_match \"^[a-z][a-z0-9_-]{1,63}$\" s),\n\
+  ChangeSlug = std.contract.from_predicate (fun s => std.string.is_match \"^[a-z0-9]+(-[a-z0-9]+)*$\" s),\n\
+  RepoSlug = std.contract.from_predicate (fun s => std.string.is_match \"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$\" s),\n\
+}\n";
+
+    let directory = TestDirectory::create("domain-types-emit-crate")?;
+    directory.write("fleet.ncl", FLEET_CONTRACTS_NCL.as_bytes())?;
+
+    let crate_dir_a = directory.path.join("crate-a");
+    let crate_dir_b = directory.path.join("crate-b");
+    let receipt_a = directory.path.join("receipt-a.json");
+    let receipt_b = directory.path.join("receipt-b.json");
+    let preserves_a = directory.path.join("receipt-a.preserves");
+    let preserves_b = directory.path.join("receipt-b.preserves");
+
+    for (out_dir, receipt_out, preserves_out) in [
+        (&crate_dir_a, &receipt_a, &preserves_a),
+        (&crate_dir_b, &receipt_b, &preserves_b),
+    ] {
+        let output = run(
+            &directory.path,
+            &[
+                "generate-domain-types",
+                "--file",
+                "fleet.ncl",
+                "--out-dir",
+                &out_dir.to_string_lossy(),
+                "--emit-crate",
+                "onix-domain-types",
+                "--receipt-out",
+                &receipt_out.to_string_lossy(),
+                "--preserves-out",
+                &preserves_out.to_string_lossy(),
+            ],
+        )?;
+        assert!(output.status.success(), "{}", output_text(&output));
+    }
+
+    // Deterministic re-run produces bit-for-bit identical crate files and Preserves receipt.
+    let cargo_a = fs::read(crate_dir_a.join(DOMAIN_TYPES_CRATE_MANIFEST_FILE))?;
+    assert_eq!(
+        cargo_a,
+        fs::read(crate_dir_b.join(DOMAIN_TYPES_CRATE_MANIFEST_FILE))?
+    );
+    let lib_a = fs::read(crate_dir_a.join(DOMAIN_TYPES_CRATE_LIB_FILE))?;
+    assert_eq!(
+        lib_a,
+        fs::read(crate_dir_b.join(DOMAIN_TYPES_CRATE_LIB_FILE))?
+    );
+    let ts_a = fs::read(crate_dir_a.join(DOMAIN_TYPES_CRATE_TS_FILE))?;
+    assert_eq!(
+        ts_a,
+        fs::read(crate_dir_b.join(DOMAIN_TYPES_CRATE_TS_FILE))?
+    );
+    let lean_a = fs::read(crate_dir_a.join(DOMAIN_TYPES_CRATE_LEAN_FILE))?;
+    assert_eq!(
+        lean_a,
+        fs::read(crate_dir_b.join(DOMAIN_TYPES_CRATE_LEAN_FILE))?
+    );
+    let receipt_json_a = fs::read(&receipt_a)?;
+    assert_eq!(receipt_json_a, fs::read(&receipt_b)?);
+    let preserves_bytes_a = fs::read(&preserves_a)?;
+    assert_eq!(preserves_bytes_a, fs::read(&preserves_b)?);
+
+    let cargo_text = String::from_utf8(cargo_a.clone())?;
+    assert!(cargo_text.contains("name = \"onix-domain-types\""));
+    assert!(cargo_text.contains("edition = \"2024\""));
+    assert!(cargo_text.contains("serde = [\"dep:serde\"]"));
+    assert!(cargo_text.contains("default-features = false, features = [\"alloc\"]"));
+
+    let lib_text = String::from_utf8(lib_a.clone())?;
+    assert!(lib_text.starts_with("#![no_std]\n#![forbid(unsafe_code)]\n"));
+    assert!(lib_text.contains("extern crate alloc;"));
+    assert!(lib_text.contains("Do not edit by hand"));
+    assert!(lib_text.contains("impl core::str::FromStr for StableId"));
+    assert!(lib_text.contains("#[cfg(feature = \"serde\")]"));
+
+    let report: serde_json::Value = serde_json::from_slice(&receipt_json_a)?;
+    assert_eq!(report["passed"], true);
+    let receipt = &report["receipt"];
+    assert_eq!(
+        receipt["schema_version"],
+        DOMAIN_TYPES_CODEGEN_SCHEMA_VERSION
+    );
+    assert_eq!(
+        receipt["receipt_identity"]["hex"],
+        compute_identity(IdentityDomain::Receipt, &preserves_bytes_a)
+            .hex
+            .as_str()
+    );
+    let artifacts = receipt["artifacts"]
+        .as_array()
+        .ok_or("expected artifacts array")?;
+    assert_eq!(artifacts.len(), 4);
+    for (filename, bytes) in [
+        (DOMAIN_TYPES_CRATE_MANIFEST_FILE, &cargo_a),
+        (DOMAIN_TYPES_CRATE_LIB_FILE, &lib_a),
+        (DOMAIN_TYPES_CRATE_TS_FILE, &ts_a),
+        (DOMAIN_TYPES_CRATE_LEAN_FILE, &lean_a),
+    ] {
+        let entry = artifacts
+            .iter()
+            .find(|item| item["filename"] == filename)
+            .ok_or_else(|| format!("missing artifact entry for {filename}"))?;
+        assert_eq!(
+            entry["blake3"],
+            Blake3Hex::from_bytes(bytes).as_str(),
+            "BLAKE3 mismatch for {filename}"
+        );
+    }
+
+    // Compile generated src/lib.rs with REAL rustc --edition 2024 --crate-type lib --emit=metadata -D warnings.
+    let lib_path = crate_dir_a.join(DOMAIN_TYPES_CRATE_LIB_FILE);
+    let rmeta_path = directory.path.join("libonix_domain_types.rmeta");
+    let rustc_out = Command::new("rustc")
+        .env("RUSTC_WRAPPER", "")
+        .args([
+            "--edition",
+            "2024",
+            "--crate-type",
+            "lib",
+            "--emit=metadata",
+            "-D",
+            "warnings",
+            "-o",
+        ])
+        .arg(&rmeta_path)
+        .arg(&lib_path)
+        .output()?;
+    assert!(
+        rustc_out.status.success(),
+        "real rustc failed on generated src/lib.rs:\n{}",
+        output_text(&rustc_out)
+    );
+    assert!(rmeta_path.is_file());
+
+    // Audit & typecheck generated lean/DomainTypesEquiv.lean with REAL lean (0 sorry, 0 custom axiom).
+    let lean_text = String::from_utf8(lean_a)?;
+    let lean_audit = audit_lean_proof_source(&lean_text);
+    assert_eq!(lean_audit.sorry_count, 0);
+    assert_eq!(lean_audit.custom_axiom_count, 0);
+    if let Some(lean_bin) = resolve_lean_binary() {
+        let lean_path = crate_dir_a.join(DOMAIN_TYPES_CRATE_LEAN_FILE);
+        let lean_out = Command::new(&lean_bin).arg(&lean_path).output()?;
+        assert!(
+            lean_out.status.success(),
+            "real lean ({}) failed on generated multi-segment DomainTypesEquiv.lean:\n{}",
+            lean_bin.display(),
+            output_text(&lean_out)
+        );
+    }
+
     Ok(())
 }

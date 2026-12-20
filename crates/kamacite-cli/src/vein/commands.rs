@@ -20,7 +20,7 @@ pub use receipts::{ProofCertArgs, parse_proof_cert_args, run_validate_proof_cert
 use super::{
     CliError, CliResult, DEFAULT_NICKEL_LIMIT_COMMAND, DEFAULT_NICKEL_SANDBOX_COMMAND,
     EXIT_FAILURE, EXIT_SUCCESS, NICKEL_COMMAND_EXPORT, NICKEL_FORMAT_JSON, NICKEL_OPTION_FORMAT,
-    next_path, nickel_evaluator_descriptor, read_ambient_path, run_nickel_version,
+    next_path, next_value, nickel_evaluator_descriptor, read_ambient_path, run_nickel_version,
 };
 use kamacite_cli::nickel_sandbox::{
     NickelSandboxFile, NickelSandboxRequest, inheritable_sandbox_data_file, resolve_command,
@@ -28,11 +28,13 @@ use kamacite_cli::nickel_sandbox::{
     validate_enforcement_command_paths,
 };
 use kamacite_core::{
-    DOMAIN_TYPES_LEAN_FILE, DOMAIN_TYPES_RUST_FILE, DOMAIN_TYPES_TS_FILE, Diagnostic,
-    DomainTypesCodegenReceipt, IdentityDomain, NICKEL_SANDBOX_SOURCE_PATH, NickelContractFileInput,
-    NickelEquivalenceInput, NickelSandboxOutcome, NickelSandboxProfile, PRESERVES_CANONICAL_CODEC,
-    ProjectionIdentity, SourceIdentity, VEIN_NICKEL_LANGUAGE, VeinAuditInput, VeinAuditValidation,
-    VeinSourceEnvelope, build_nickel_contracts_manifest, compute_identity, generate_domain_types,
+    DOMAIN_TYPES_CRATE_LEAN_FILE, DOMAIN_TYPES_CRATE_LIB_FILE, DOMAIN_TYPES_CRATE_MANIFEST_FILE,
+    DOMAIN_TYPES_CRATE_TS_FILE, DOMAIN_TYPES_LEAN_FILE, DOMAIN_TYPES_RUST_FILE,
+    DOMAIN_TYPES_TS_FILE, Diagnostic, DomainTypesCodegenOptions, DomainTypesCodegenReceipt,
+    IdentityDomain, NICKEL_SANDBOX_SOURCE_PATH, NickelContractFileInput, NickelEquivalenceInput,
+    NickelSandboxOutcome, NickelSandboxProfile, PRESERVES_CANONICAL_CODEC, ProjectionIdentity,
+    SourceIdentity, VEIN_NICKEL_LANGUAGE, VeinAuditInput, VeinAuditValidation, VeinSourceEnvelope,
+    build_nickel_contracts_manifest, compute_identity, generate_domain_types_with_options,
     nickel_json_to_preserves, nickel_sandbox_profile, validate_nickel_equivalence,
     validate_nickel_sandbox, validate_vein_audit,
 };
@@ -74,6 +76,7 @@ pub struct ExportNickelContractsArgs {
 pub struct GenerateDomainTypesArgs {
     files: Vec<PathBuf>,
     out_dir: PathBuf,
+    emit_crate: Option<String>,
     evaluator_command: Option<PathBuf>,
     receipt_output: Option<PathBuf>,
     preserves_output: Option<PathBuf>,
@@ -198,6 +201,7 @@ pub fn parse_generate_domain_types_args(
 ) -> CliResult<GenerateDomainTypesArgs> {
     let mut files = Vec::new();
     let mut out_dir = None;
+    let mut emit_crate = None;
     let mut evaluator_command = None;
     let mut receipt_output = None;
     let mut preserves_output = None;
@@ -205,6 +209,7 @@ pub fn parse_generate_domain_types_args(
         match flag.as_str() {
             "--file" => files.push(next_path(&mut args, "--file")?),
             "--out-dir" => out_dir = Some(next_path(&mut args, "--out-dir")?),
+            "--emit-crate" => emit_crate = Some(next_value(&mut args, "--emit-crate")?),
             "--evaluator-command" => {
                 evaluator_command = Some(next_path(&mut args, "--evaluator-command")?);
             }
@@ -231,6 +236,7 @@ pub fn parse_generate_domain_types_args(
     Ok(GenerateDomainTypesArgs {
         files,
         out_dir,
+        emit_crate,
         evaluator_command,
         receipt_output,
         preserves_output,
@@ -411,7 +417,10 @@ pub fn run_generate_domain_types(args: &GenerateDomainTypesArgs) -> CliResult<i3
         },
     )?;
 
-    let report = match generate_domain_types(&manifest) {
+    let options = DomainTypesCodegenOptions {
+        emit_crate: args.emit_crate.clone(),
+    };
+    let report = match generate_domain_types_with_options(&manifest, &options) {
         Ok(output) => {
             std::fs::create_dir_all(&args.out_dir).map_err(|error| {
                 CliError(format!(
@@ -419,21 +428,44 @@ pub fn run_generate_domain_types(args: &GenerateDomainTypesArgs) -> CliResult<i3
                     args.out_dir.display()
                 ))
             })?;
-            write_generated_file(
-                &args.out_dir.join(DOMAIN_TYPES_RUST_FILE),
-                output.rust_source.as_bytes(),
-                "domain_types.rs",
-            )?;
-            write_generated_file(
-                &args.out_dir.join(DOMAIN_TYPES_TS_FILE),
-                output.ts_source.as_bytes(),
-                "domain_types.ts",
-            )?;
-            write_generated_file(
-                &args.out_dir.join(DOMAIN_TYPES_LEAN_FILE),
-                output.lean_source.as_bytes(),
-                "DomainTypesEquiv.lean",
-            )?;
+            if let Some(cargo_toml) = output.cargo_toml.as_deref() {
+                write_generated_file(
+                    &args.out_dir.join(DOMAIN_TYPES_CRATE_MANIFEST_FILE),
+                    cargo_toml.as_bytes(),
+                    DOMAIN_TYPES_CRATE_MANIFEST_FILE,
+                )?;
+                write_generated_file(
+                    &args.out_dir.join(DOMAIN_TYPES_CRATE_LIB_FILE),
+                    output.rust_source.as_bytes(),
+                    DOMAIN_TYPES_CRATE_LIB_FILE,
+                )?;
+                write_generated_file(
+                    &args.out_dir.join(DOMAIN_TYPES_CRATE_TS_FILE),
+                    output.ts_source.as_bytes(),
+                    DOMAIN_TYPES_CRATE_TS_FILE,
+                )?;
+                write_generated_file(
+                    &args.out_dir.join(DOMAIN_TYPES_CRATE_LEAN_FILE),
+                    output.lean_source.as_bytes(),
+                    DOMAIN_TYPES_CRATE_LEAN_FILE,
+                )?;
+            } else {
+                write_generated_file(
+                    &args.out_dir.join(DOMAIN_TYPES_RUST_FILE),
+                    output.rust_source.as_bytes(),
+                    DOMAIN_TYPES_RUST_FILE,
+                )?;
+                write_generated_file(
+                    &args.out_dir.join(DOMAIN_TYPES_TS_FILE),
+                    output.ts_source.as_bytes(),
+                    DOMAIN_TYPES_TS_FILE,
+                )?;
+                write_generated_file(
+                    &args.out_dir.join(DOMAIN_TYPES_LEAN_FILE),
+                    output.lean_source.as_bytes(),
+                    DOMAIN_TYPES_LEAN_FILE,
+                )?;
+            }
             if let Some(preserves_path) = args.preserves_output.as_deref() {
                 write_generated_file(
                     preserves_path,

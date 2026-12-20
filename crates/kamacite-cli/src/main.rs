@@ -4168,7 +4168,7 @@ fn print_help() {
          kamacite-validate validate-vein-proof-cert (--input PATH | --cert PATH [--cert-logical-path PATH] --summary PATH --lean-version TEXT) [--compiler-lab-audit PATH] [--out PATH] [--preserves-out PATH]\n\
          kamacite-validate verify-nickel-equivalence --before PATH --after PATH [--output PATH] [--evaluator-command PATH]\n\
          kamacite-validate export-nickel-contracts --file PATH [--file PATH ...] [--out PATH] [--preserves-out PATH] [--evaluator-command PATH]\n\
-         kamacite-validate generate-domain-types --file PATH [--file PATH ...] --out-dir DIR [--receipt-out PATH] [--preserves-out PATH] [--evaluator-command PATH]"
+         kamacite-validate generate-domain-types --file PATH [--file PATH ...] --out-dir DIR [--emit-crate CRATE_NAME] [--receipt-out PATH] [--preserves-out PATH] [--evaluator-command PATH]"
     );
 }
 
