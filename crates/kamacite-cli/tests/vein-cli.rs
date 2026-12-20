@@ -16,8 +16,9 @@
 )]
 
 use kamacite_core::{
-    Blake3Hex, IdentityDomain, VEIN_AUDIT_SCHEMA_VERSION, VEIN_BOUNDARY_ROLE, VEIN_LEAN_LANGUAGE,
-    VEIN_NICKEL_CONTRACTS_SCHEMA_VERSION, VEIN_PROOF_CERT_JSON_PROJECTION,
+    Blake3Hex, DOMAIN_TYPES_CODEGEN_SCHEMA_VERSION, DOMAIN_TYPES_LEAN_FILE, DOMAIN_TYPES_RUST_FILE,
+    DOMAIN_TYPES_TS_FILE, IdentityDomain, VEIN_AUDIT_SCHEMA_VERSION, VEIN_BOUNDARY_ROLE,
+    VEIN_LEAN_LANGUAGE, VEIN_NICKEL_CONTRACTS_SCHEMA_VERSION, VEIN_PROOF_CERT_JSON_PROJECTION,
     VEIN_PROOF_CERT_SCHEMA_VERSION, VEIN_PROOF_CERT_VALENCE_SCHEMA_VERSION, VeinAuditInput,
     VeinExtractionArtifact, VeinProofCertInput, VeinSeamFinding, VeinSourceEnvelope,
     compute_identity, default_vein_proof_cert_non_claims,
@@ -1077,6 +1078,233 @@ let base = import \"./base.ncl\" in\n\
         !explicit_missing.status.success(),
         "{}",
         output_text(&explicit_missing)
+    );
+    Ok(())
+}
+
+fn resolve_lean_binary() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME") {
+        let elan_lean = PathBuf::from(home).join(".elan/bin/lean");
+        if elan_lean.is_file() {
+            return Some(elan_lean);
+        }
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join("lean");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[test]
+fn generate_domain_types_compiles_with_real_rustc_and_typechecks_with_real_lean()
+-> Result<(), Box<dyn std::error::Error>> {
+    const BASE_NCL: &str = "\
+{\n\
+  blake3_hex_re = \"^[0-9a-f]{64}$\",\n\
+  stable_id_re = \"^[a-zA-Z0-9-]+$\",\n\
+  b3_prefix = \"^b3:\",\n\
+  hex_tail = \"[0-9a-f]{64}$\",\n\
+}\n";
+    const CONTRACTS_NCL: &str = "\
+let base = import \"./base.ncl\" in\n\
+{\n\
+  Blake3Hex = std.contract.from_predicate (fun s => std.string.is_match base.blake3_hex_re s),\n\
+  StableId = std.contract.from_predicate (fun s => s |> std.string.is_match base.stable_id_re),\n\
+  B3Digest = std.contract.from_predicate (fun s => std.string.is_match (base.b3_prefix ++ base.hex_tail) s),\n\
+}\n";
+
+    let directory = TestDirectory::create("domain-types-codegen")?;
+    directory.write("base.ncl", BASE_NCL.as_bytes())?;
+    directory.write("contracts.ncl", CONTRACTS_NCL.as_bytes())?;
+
+    let out_dir_a = directory.path.join("gen-a");
+    let out_dir_b = directory.path.join("gen-b");
+    let receipt_a = directory.path.join("receipt-a.json");
+    let receipt_b = directory.path.join("receipt-b.json");
+    let preserves_a = directory.path.join("receipt-a.preserves");
+    let preserves_b = directory.path.join("receipt-b.preserves");
+
+    let run_a = run(
+        &directory.path,
+        &[
+            "generate-domain-types",
+            "--file",
+            "contracts.ncl",
+            "--out-dir",
+            &out_dir_a.to_string_lossy(),
+            "--receipt-out",
+            &receipt_a.to_string_lossy(),
+            "--preserves-out",
+            &preserves_a.to_string_lossy(),
+        ],
+    )?;
+    assert!(run_a.status.success(), "{}", output_text(&run_a));
+
+    let run_b = run(
+        &directory.path,
+        &[
+            "generate-domain-types",
+            "--file",
+            "contracts.ncl",
+            "--out-dir",
+            &out_dir_b.to_string_lossy(),
+            "--receipt-out",
+            &receipt_b.to_string_lossy(),
+            "--preserves-out",
+            &preserves_b.to_string_lossy(),
+        ],
+    )?;
+    assert!(run_b.status.success(), "{}", output_text(&run_b));
+
+    // Deterministic re-run produces bit-for-bit identical files and Preserves receipt.
+    let rs_a = fs::read(out_dir_a.join(DOMAIN_TYPES_RUST_FILE))?;
+    let rs_b = fs::read(out_dir_b.join(DOMAIN_TYPES_RUST_FILE))?;
+    assert_eq!(rs_a, rs_b);
+
+    let ts_a = fs::read(out_dir_a.join(DOMAIN_TYPES_TS_FILE))?;
+    let ts_b = fs::read(out_dir_b.join(DOMAIN_TYPES_TS_FILE))?;
+    assert_eq!(ts_a, ts_b);
+
+    let lean_a = fs::read(out_dir_a.join(DOMAIN_TYPES_LEAN_FILE))?;
+    let lean_b = fs::read(out_dir_b.join(DOMAIN_TYPES_LEAN_FILE))?;
+    assert_eq!(lean_a, lean_b);
+
+    let receipt_json_a = fs::read(&receipt_a)?;
+    let receipt_json_b = fs::read(&receipt_b)?;
+    assert_eq!(receipt_json_a, receipt_json_b);
+
+    let preserves_bytes_a = fs::read(&preserves_a)?;
+    let preserves_bytes_b = fs::read(&preserves_b)?;
+    assert_eq!(preserves_bytes_a, preserves_bytes_b);
+
+    // Verify receipt schema and cryptographic bindings.
+    let report: serde_json::Value = serde_json::from_slice(&receipt_json_a)?;
+    assert_eq!(report["passed"], true);
+    let receipt = &report["receipt"];
+    assert_eq!(
+        receipt["schema_version"],
+        DOMAIN_TYPES_CODEGEN_SCHEMA_VERSION
+    );
+    assert_eq!(
+        receipt["receipt_identity"]["hex"],
+        compute_identity(IdentityDomain::Receipt, &preserves_bytes_a)
+            .hex
+            .as_str()
+    );
+    assert_eq!(
+        receipt["source_envelopes"][0]["source_identity"]["hex"],
+        compute_identity(IdentityDomain::Source, CONTRACTS_NCL.as_bytes())
+            .hex
+            .as_str()
+    );
+    let artifacts = receipt["artifacts"]
+        .as_array()
+        .ok_or("expected artifacts array")?;
+    assert_eq!(artifacts.len(), 3);
+    for (filename, bytes) in [
+        (DOMAIN_TYPES_RUST_FILE, &rs_a),
+        (DOMAIN_TYPES_TS_FILE, &ts_a),
+        (DOMAIN_TYPES_LEAN_FILE, &lean_a),
+    ] {
+        let entry = artifacts
+            .iter()
+            .find(|item| item["filename"] == filename)
+            .ok_or_else(|| format!("missing artifact entry for {filename}"))?;
+        assert_eq!(
+            entry["blake3"],
+            Blake3Hex::from_bytes(bytes).as_str(),
+            "BLAKE3 mismatch for {filename}"
+        );
+    }
+
+    // Verify generated TypeScript contains branded types and type guards.
+    let ts_text = String::from_utf8(ts_a)?;
+    assert!(
+        ts_text.contains("export type Blake3Hex = string & { readonly __brand: \"Blake3Hex\" };")
+    );
+    assert!(ts_text.contains("export function isBlake3Hex(s: string): s is Blake3Hex"));
+    assert!(ts_text.contains("export function isStableId(s: string): s is StableId"));
+    assert!(ts_text.contains("export function isB3Digest(s: string): s is B3Digest"));
+
+    // Compile the generated domain_types.rs with REAL rustc --edition 2024 --crate-type lib --emit=metadata -D warnings.
+    let rust_path = out_dir_a.join(DOMAIN_TYPES_RUST_FILE);
+    let rmeta_path = directory.path.join("libdomain_types.rmeta");
+    let rustc_out = Command::new("rustc")
+        .env("RUSTC_WRAPPER", "")
+        .args([
+            "--edition",
+            "2024",
+            "--crate-type",
+            "lib",
+            "--emit=metadata",
+            "-D",
+            "warnings",
+            "-o",
+        ])
+        .arg(&rmeta_path)
+        .arg(&rust_path)
+        .output()?;
+    assert!(
+        rustc_out.status.success(),
+        "real rustc failed on generated domain_types.rs:\n{}",
+        output_text(&rustc_out)
+    );
+    assert!(rmeta_path.is_file());
+
+    // Type-check the generated DomainTypesEquiv.lean with REAL lean when available.
+    if let Some(lean_bin) = resolve_lean_binary() {
+        let lean_path = out_dir_a.join(DOMAIN_TYPES_LEAN_FILE);
+        let lean_out = Command::new(&lean_bin).arg(&lean_path).output()?;
+        assert!(
+            lean_out.status.success(),
+            "real lean ({}) failed on generated DomainTypesEquiv.lean:\n{}",
+            lean_bin.display(),
+            output_text(&lean_out)
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn generate_domain_types_fails_closed_on_unsupported_regex()
+-> Result<(), Box<dyn std::error::Error>> {
+    const UNSUPPORTED_NCL: &str = "\
+{\n\
+  BadAlternation = std.contract.from_predicate (fun s => std.string.is_match \"^(foo|bar)$\" s),\n\
+}\n";
+
+    let directory = TestDirectory::create("domain-types-neg")?;
+    directory.write("bad.ncl", UNSUPPORTED_NCL.as_bytes())?;
+    let out_dir = directory.path.join("must-not-write");
+    let preserves = directory.path.join("must-not-exist.preserves");
+
+    let output = run(
+        &directory.path,
+        &[
+            "generate-domain-types",
+            "--file",
+            "bad.ncl",
+            "--out-dir",
+            &out_dir.to_string_lossy(),
+            "--preserves-out",
+            &preserves.to_string_lossy(),
+        ],
+    )?;
+    assert!(!output.status.success(), "{}", output_text(&output));
+    assert!(!out_dir.exists());
+    assert!(!preserves.exists());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report["passed"], false);
+    assert!(report["receipt"].is_null());
+    assert!(
+        report["diagnostics"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
     );
     Ok(())
 }

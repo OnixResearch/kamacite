@@ -28,10 +28,11 @@ use kamacite_cli::nickel_sandbox::{
     validate_enforcement_command_paths,
 };
 use kamacite_core::{
-    Diagnostic, IdentityDomain, NICKEL_SANDBOX_SOURCE_PATH, NickelContractFileInput,
+    DOMAIN_TYPES_LEAN_FILE, DOMAIN_TYPES_RUST_FILE, DOMAIN_TYPES_TS_FILE, Diagnostic,
+    DomainTypesCodegenReceipt, IdentityDomain, NICKEL_SANDBOX_SOURCE_PATH, NickelContractFileInput,
     NickelEquivalenceInput, NickelSandboxOutcome, NickelSandboxProfile, PRESERVES_CANONICAL_CODEC,
     ProjectionIdentity, SourceIdentity, VEIN_NICKEL_LANGUAGE, VeinAuditInput, VeinAuditValidation,
-    VeinSourceEnvelope, build_nickel_contracts_manifest, compute_identity,
+    VeinSourceEnvelope, build_nickel_contracts_manifest, compute_identity, generate_domain_types,
     nickel_json_to_preserves, nickel_sandbox_profile, validate_nickel_equivalence,
     validate_nickel_sandbox, validate_vein_audit,
 };
@@ -67,6 +68,22 @@ pub struct ExportNickelContractsArgs {
     output: Option<PathBuf>,
     preserves_output: Option<PathBuf>,
     evaluator_command: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GenerateDomainTypesArgs {
+    files: Vec<PathBuf>,
+    out_dir: PathBuf,
+    evaluator_command: Option<PathBuf>,
+    receipt_output: Option<PathBuf>,
+    preserves_output: Option<PathBuf>,
+}
+
+#[derive(Serialize)]
+struct GenerateDomainTypesReport {
+    passed: bool,
+    receipt: Option<DomainTypesCodegenReceipt>,
+    diagnostics: Vec<Diagnostic>,
 }
 
 struct SandboxedNickelContext {
@@ -173,6 +190,50 @@ pub fn parse_nickel_contracts_args(
         output,
         preserves_output,
         evaluator_command,
+    })
+}
+
+pub fn parse_generate_domain_types_args(
+    mut args: impl Iterator<Item = String>,
+) -> CliResult<GenerateDomainTypesArgs> {
+    let mut files = Vec::new();
+    let mut out_dir = None;
+    let mut evaluator_command = None;
+    let mut receipt_output = None;
+    let mut preserves_output = None;
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--file" => files.push(next_path(&mut args, "--file")?),
+            "--out-dir" => out_dir = Some(next_path(&mut args, "--out-dir")?),
+            "--evaluator-command" => {
+                evaluator_command = Some(next_path(&mut args, "--evaluator-command")?);
+            }
+            "--receipt-out" | "--out" | "--output" => {
+                receipt_output = Some(next_path(&mut args, flag.as_str())?);
+            }
+            "--preserves-out" => {
+                preserves_output = Some(next_path(&mut args, "--preserves-out")?);
+            }
+            unknown => {
+                return Err(CliError(format!(
+                    "unknown generate-domain-types argument: {unknown}"
+                )));
+            }
+        }
+    }
+    if files.is_empty() {
+        return Err(CliError(
+            "generate-domain-types requires at least one --file PATH".to_string(),
+        ));
+    }
+    let out_dir = out_dir
+        .ok_or_else(|| CliError("generate-domain-types requires --out-dir DIR".to_string()))?;
+    Ok(GenerateDomainTypesArgs {
+        files,
+        out_dir,
+        evaluator_command,
+        receipt_output,
+        preserves_output,
     })
 }
 
@@ -330,6 +391,96 @@ pub fn run_export_nickel_contracts(args: &ExportNickelContractsArgs) -> CliResul
         EXIT_SUCCESS
     } else {
         EXIT_FAILURE
+    })
+}
+
+/// Evaluates Nickel contract files via the zero-config sandboxed hybrid evaluator,
+/// generates `#![no_std]` Rust newtypes, TypeScript branded guards, Lean 4
+/// equivalence certificates, and writes the canonical Preserves + JSON receipt.
+pub fn run_generate_domain_types(args: &GenerateDomainTypesArgs) -> CliResult<i32> {
+    let context = prepare_sandboxed_nickel_context(args.evaluator_command.as_deref())?;
+    let mut file_inputs = Vec::with_capacity(args.files.len());
+    for path in &args.files {
+        file_inputs.push(evaluate_contract_file_in_sandbox(&context, path)?);
+    }
+    let manifest = build_nickel_contracts_manifest(&context.evaluator_id, file_inputs).map_err(
+        |diagnostics| {
+            let rendered = serde_json::to_string_pretty(&diagnostics)
+                .unwrap_or_else(|error| format!("diagnostic rendering failed: {error}"));
+            CliError(format!("Nickel contracts manifest failed: {rendered}"))
+        },
+    )?;
+
+    let report = match generate_domain_types(&manifest) {
+        Ok(output) => {
+            std::fs::create_dir_all(&args.out_dir).map_err(|error| {
+                CliError(format!(
+                    "create domain-types output directory {} failed: {error}",
+                    args.out_dir.display()
+                ))
+            })?;
+            write_generated_file(
+                &args.out_dir.join(DOMAIN_TYPES_RUST_FILE),
+                output.rust_source.as_bytes(),
+                "domain_types.rs",
+            )?;
+            write_generated_file(
+                &args.out_dir.join(DOMAIN_TYPES_TS_FILE),
+                output.ts_source.as_bytes(),
+                "domain_types.ts",
+            )?;
+            write_generated_file(
+                &args.out_dir.join(DOMAIN_TYPES_LEAN_FILE),
+                output.lean_source.as_bytes(),
+                "DomainTypesEquiv.lean",
+            )?;
+            if let Some(preserves_path) = args.preserves_output.as_deref() {
+                write_generated_file(
+                    preserves_path,
+                    &output.receipt.preserves_bytes,
+                    "domain-types Preserves receipt",
+                )?;
+            }
+            GenerateDomainTypesReport {
+                passed: true,
+                receipt: Some(output.receipt),
+                diagnostics: Vec::new(),
+            }
+        }
+        Err(diagnostics) => GenerateDomainTypesReport {
+            passed: false,
+            receipt: None,
+            diagnostics,
+        },
+    };
+    write_json(
+        &report,
+        args.receipt_output.as_deref(),
+        "domain-types codegen receipt",
+    )?;
+    Ok(if report.passed {
+        EXIT_SUCCESS
+    } else {
+        EXIT_FAILURE
+    })
+}
+
+fn write_generated_file(path: &Path, bytes: &[u8], label: &str) -> CliResult<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            CliError(format!(
+                "create parent directory for {label} ({}) failed: {error}",
+                path.display()
+            ))
+        })?;
+    }
+    std::fs::write(path, bytes).map_err(|error| {
+        CliError(format!(
+            "{label} write failed for {}: {error}",
+            path.display()
+        ))
     })
 }
 

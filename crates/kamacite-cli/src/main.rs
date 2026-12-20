@@ -210,6 +210,7 @@ enum Command {
     ValidateVeinProofCert(vein_commands::ProofCertArgs),
     VerifyNickelEquivalence(vein_commands::NickelEquivalenceArgs),
     ExportNickelContracts(vein_commands::ExportNickelContractsArgs),
+    GenerateDomainTypes(vein_commands::GenerateDomainTypesArgs),
     Help,
 }
 
@@ -970,6 +971,7 @@ fn run() -> CliResult<i32> {
             vein_commands::run_verify_nickel_equivalence(&args)
         }
         Command::ExportNickelContracts(args) => vein_commands::run_export_nickel_contracts(&args),
+        Command::GenerateDomainTypes(args) => vein_commands::run_generate_domain_types(&args),
         Command::Help => {
             print_help();
             Ok(EXIT_SUCCESS)
@@ -1004,6 +1006,8 @@ fn parse_command(args: Vec<String>) -> CliResult<Command> {
             .map(Command::VerifyNickelEquivalence),
         "export-nickel-contracts" => vein_commands::parse_nickel_contracts_args(args_iter)
             .map(Command::ExportNickelContracts),
+        "generate-domain-types" => vein_commands::parse_generate_domain_types_args(args_iter)
+            .map(Command::GenerateDomainTypes),
         "help" | "--help" | "-h" => Ok(Command::Help),
         unknown => Err(CliError(format!("unknown command: {unknown}"))),
     }
@@ -4163,7 +4167,8 @@ fn print_help() {
          kamacite-validate validate-vein-audit --input PATH [--output PATH]\n\
          kamacite-validate validate-vein-proof-cert (--input PATH | --cert PATH [--cert-logical-path PATH] --summary PATH --lean-version TEXT) [--compiler-lab-audit PATH] [--out PATH] [--preserves-out PATH]\n\
          kamacite-validate verify-nickel-equivalence --before PATH --after PATH [--output PATH] [--evaluator-command PATH]\n\
-         kamacite-validate export-nickel-contracts --file PATH [--file PATH ...] [--out PATH] [--preserves-out PATH] [--evaluator-command PATH]"
+         kamacite-validate export-nickel-contracts --file PATH [--file PATH ...] [--out PATH] [--preserves-out PATH] [--evaluator-command PATH]\n\
+         kamacite-validate generate-domain-types --file PATH [--file PATH ...] --out-dir DIR [--receipt-out PATH] [--preserves-out PATH] [--evaluator-command PATH]"
     );
 }
 

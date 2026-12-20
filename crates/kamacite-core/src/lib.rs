@@ -288,6 +288,13 @@ pub use vein::audit::{
     validate_nickel_equivalence, validate_vein_audit, validate_vein_proof_cert,
     vein_proof_cert_json_projection,
 };
+pub use vein::codegen::{
+    AnchoredRegexSpec, CharClass, DOMAIN_TYPES_CODEGEN_NON_CLAIMS, DOMAIN_TYPES_CODEGEN_ROOT_LABEL,
+    DOMAIN_TYPES_CODEGEN_SCHEMA_VERSION, DOMAIN_TYPES_LEAN_FILE, DOMAIN_TYPES_RUST_FILE,
+    DOMAIN_TYPES_TS_FILE, DomainTypesCodegenOutput, DomainTypesCodegenReceipt,
+    GeneratedArtifactDigest, GeneratedDomainTypeSpec, RegexBody, generate_domain_types,
+    parse_anchored_ascii_regex,
+};
 pub use vein::semantic_cutoff::{
     CtGateViolation, E_CERT_METADATA_INVALID, E_CT_GATE_VIOLATION, E_MANTLE_CAS_REUSE_INVALID,
     E_OCTET_DIFF_GATE_FAILED, E_RECIPE_DIGEST_MISMATCH, E_RECIPE_INVALID_PAYLOAD,
