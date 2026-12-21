@@ -19,10 +19,15 @@
 
 const FROM_PREDICATE_PATH: &str = "std.contract.from_predicate";
 const IS_MATCH_PATH: &str = "std.string.is_match";
+const IS_STRING_PATH: &str = "std.is_string";
+const STRING_LENGTH_PATH: &str = "std.string.length";
 
 /// Builds a data-only Nickel wrapper expression when `source` has a top-level
 /// record containing at least one extractable `std.contract.from_predicate`
-/// binding. Returns `None` when no predicate binding is rewritten.
+/// binding, or top-level `let`-bound `std.contract.from_predicate` definitions
+/// in the preamble (as used in fleet policy contracts such as
+/// `cairn-policy/lifecycle-store-contracts.ncl` and `audits/ast-grep/contracts.ncl`).
+/// Returns `None` when no predicate binding is rewritten.
 pub fn build_from_predicate_wrapper(source: &str) -> Option<String> {
     let (record_open, record_close) = find_top_level_record_span(source)?;
     let preamble = &source[..record_open];
@@ -41,12 +46,7 @@ pub fn build_from_predicate_wrapper(source: &str) -> Option<String> {
         };
         let field_name = extract_field_name(header)?;
         let rhs_trimmed = strip_leading_ws_and_comments(rhs).trim_end();
-        if let Some(patterns) = extract_from_predicate_patterns(rhs_trimmed) {
-            let value_expr = if patterns.len() == 1 {
-                patterns[0].clone()
-            } else {
-                format!("[{}]", patterns.join(", "))
-            };
+        if let Some(value_expr) = extract_from_predicate_value(rhs_trimmed) {
             rewritten_entries.push(format!("  {field_name} = {value_expr},"));
             rewrote_any = true;
         } else if !looks_like_non_exportable_contract(rhs_trimmed) {
@@ -54,14 +54,155 @@ pub fn build_from_predicate_wrapper(source: &str) -> Option<String> {
         }
     }
 
-    if !rewrote_any {
-        return None;
+    if rewrote_any {
+        return Some(format!(
+            "{preamble}{{\n{}\n}}{suffix}",
+            rewritten_entries.join("\n")
+        ));
     }
 
+    // Fallback for fleet contract files that define `std.contract.from_predicate`
+    // bindings via top-level `let Name = ... in` statements in the preamble and
+    // export record schemas from the final record.
+    let let_entries = extract_preamble_predicate_entries(preamble);
+    if let_entries.is_empty() {
+        return None;
+    }
+    let rendered_entries: Vec<String> = let_entries
+        .into_iter()
+        .map(|(name, value_expr)| format!("  {name} = {value_expr},"))
+        .collect();
     Some(format!(
-        "{preamble}{{\n{}\n}}{suffix}",
-        rewritten_entries.join("\n")
+        "{preamble}{{\n{}\n}}\n",
+        rendered_entries.join("\n")
     ))
+}
+
+fn extract_preamble_predicate_entries(preamble: &str) -> Vec<(String, String)> {
+    let bytes = preamble.as_bytes();
+    let mut index = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut entries: Vec<(String, String)> = Vec::new();
+
+    while index < bytes.len() {
+        if let Some(next) = skip_comment_or_string(preamble, index) {
+            index = next;
+            continue;
+        }
+        if paren_depth == 0
+            && bracket_depth == 0
+            && brace_depth == 0
+            && matches_keyword_at(preamble, index, "let")
+            && let Some((name, rhs, next_idx)) = parse_top_level_let_binding(preamble, index)
+        {
+            let rhs_trimmed = strip_leading_ws_and_comments(rhs).trim_end();
+            if let Some(value_expr) = extract_from_predicate_value(rhs_trimmed) {
+                if let Some(existing) = entries.iter_mut().find(|(k, _)| k == name) {
+                    existing.1 = value_expr;
+                } else {
+                    entries.push((name.to_string(), value_expr));
+                }
+            }
+            index = next_idx;
+            continue;
+        }
+        match bytes[index] {
+            b'(' => paren_depth = paren_depth.saturating_add(1),
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth = bracket_depth.saturating_add(1),
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'{' => brace_depth = brace_depth.saturating_add(1),
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            _ => {}
+        }
+        index += 1;
+    }
+
+    entries
+}
+
+fn parse_top_level_let_binding(text: &str, let_idx: usize) -> Option<(&str, &str, usize)> {
+    let bytes = text.as_bytes();
+    let mut index = let_idx + 3;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut eq_idx = None;
+
+    while index < bytes.len() {
+        if let Some(next) = skip_comment_or_string(text, index) {
+            index = next;
+            continue;
+        }
+        match bytes[index] {
+            b'(' => paren_depth = paren_depth.saturating_add(1),
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth = bracket_depth.saturating_add(1),
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'{' => brace_depth = brace_depth.saturating_add(1),
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'=' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                let prev = index.checked_sub(1).and_then(|pos| bytes.get(pos)).copied();
+                let next = bytes.get(index + 1).copied();
+                if !matches!(prev, Some(b'=' | b'!' | b'<' | b'>'))
+                    && !matches!(next, Some(b'=' | b'>'))
+                {
+                    eq_idx = Some(index);
+                    break;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+
+    let eq_pos = eq_idx?;
+    let header = &text[let_idx + 3..eq_pos];
+    let name = extract_field_name(header)?;
+
+    // Scan RHS until matching `in` at depth 0.
+    let rhs_start = eq_pos + 1;
+    let mut cursor = rhs_start;
+    let mut nested_let_depth = 0usize;
+    paren_depth = 0;
+    bracket_depth = 0;
+    brace_depth = 0;
+
+    while cursor < bytes.len() {
+        if let Some(next) = skip_comment_or_string(text, cursor) {
+            cursor = next;
+            continue;
+        }
+        if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
+            if matches_keyword_at(text, cursor, "let") {
+                nested_let_depth = nested_let_depth.saturating_add(1);
+                cursor += 3;
+                continue;
+            }
+            if matches_keyword_at(text, cursor, "in") {
+                if nested_let_depth == 0 {
+                    return Some((name, &text[rhs_start..cursor], cursor + 2));
+                }
+                nested_let_depth = nested_let_depth.saturating_sub(1);
+                cursor += 2;
+                continue;
+            }
+        }
+        match bytes[cursor] {
+            b'(' => paren_depth = paren_depth.saturating_add(1),
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth = bracket_depth.saturating_add(1),
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'{' => brace_depth = brace_depth.saturating_add(1),
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            _ => {}
+        }
+        cursor += 1;
+    }
+
+    None
 }
 
 fn find_top_level_record_span(source: &str) -> Option<(usize, usize)> {
@@ -203,7 +344,7 @@ fn extract_field_name(header: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
-fn extract_from_predicate_patterns(rhs: &str) -> Option<Vec<String>> {
+fn extract_from_predicate_value(rhs: &str) -> Option<String> {
     let unwrapped = unwrap_outer_parens(rhs);
     let predicate_expr = extract_predicate_argument(unwrapped)?;
     let predicate_unwrapped = unwrap_outer_parens(predicate_expr);
@@ -211,8 +352,434 @@ fn extract_from_predicate_patterns(rhs: &str) -> Option<Vec<String>> {
         Some((param, body)) => (Some(param), body),
         None => (None, predicate_unwrapped),
     };
-    let patterns = collect_is_match_patterns(body, param_name);
-    (!patterns.is_empty()).then_some(patterns)
+
+    let body = unwrap_outer_parens(body);
+    let mut nullable = false;
+    let mut non_null_body = body;
+
+    if let Some(param) = param_name {
+        let or_branches = split_top_level_binary_op(body, b'|');
+        if or_branches.len() == 2 {
+            let left = unwrap_outer_parens(or_branches[0]);
+            let right = unwrap_outer_parens(or_branches[1]);
+            if is_null_check(left, param) {
+                nullable = true;
+                non_null_body = right;
+            } else if is_null_check(right, param) {
+                nullable = true;
+                non_null_body = left;
+            }
+        }
+    }
+
+    let clauses = split_top_level_binary_op(non_null_body, b'&');
+    let mut length_guards: Vec<(&'static str, usize)> = Vec::new();
+    let mut match_any: Vec<String> = Vec::new();
+    let mut not_match: Vec<String> = Vec::new();
+    let mut unsupported_clause: Option<String> = None;
+
+    for raw_clause in clauses {
+        let clause = unwrap_outer_parens(raw_clause);
+        if clause.is_empty() {
+            continue;
+        }
+        if let Some(param) = param_name
+            && is_string_type_check(clause, param)
+        {
+            continue;
+        }
+        if let Some(param) = param_name
+            && let Some(guard) = parse_length_guard(clause, param)
+        {
+            length_guards.push(guard);
+            continue;
+        }
+        if let Some(neg_pat) = parse_negated_is_match_expr(clause, param_name) {
+            if !not_match.iter().any(|p| p == &neg_pat) {
+                not_match.push(neg_pat);
+            }
+            continue;
+        }
+        if let Some(pos_pat) = parse_is_match_expr(clause, param_name) {
+            if !match_any.is_empty() {
+                unsupported_clause = Some(format!(
+                    "multiple conjoined positive is_match clauses are not supported: `{clause}`"
+                ));
+            } else {
+                match_any.push(pos_pat);
+            }
+            continue;
+        }
+        // Check for finite regex disjunction `std.string.is_match A v || std.string.is_match B v`.
+        let disjuncts = split_top_level_binary_op(clause, b'|');
+        if disjuncts.len() >= 2 {
+            let mut parsed_alts = Vec::with_capacity(disjuncts.len());
+            let mut all_matches = true;
+            for alt in &disjuncts {
+                if let Some(pat) = parse_is_match_expr(unwrap_outer_parens(alt), param_name) {
+                    if !parsed_alts.iter().any(|p| p == &pat) {
+                        parsed_alts.push(pat);
+                    }
+                } else {
+                    all_matches = false;
+                    break;
+                }
+            }
+            if all_matches && !parsed_alts.is_empty() {
+                if !match_any.is_empty() {
+                    unsupported_clause = Some(format!(
+                        "multiple conjoined positive is_match groups are not supported: `{clause}`"
+                    ));
+                } else {
+                    match_any = parsed_alts;
+                }
+                continue;
+            }
+        }
+        // Unrecognized clause.
+        if unsupported_clause.is_none() {
+            unsupported_clause = Some(clause.to_string());
+        }
+    }
+
+    let mentions_is_match = contains_path_outside_strings(body, IS_MATCH_PATH);
+    if !mentions_is_match && match_any.is_empty() && not_match.is_empty() {
+        // Not a regex or path-traversal contract (e.g. NonEmptyString, enum, number range).
+        return None;
+    }
+
+    if let Some(detail) = unsupported_clause {
+        let escaped_detail = escape_nickel_string(&detail);
+        return Some(format!(
+            "{{ __kamacite_predicate = \"v1\", unsupported = true, detail = {escaped_detail} }}"
+        ));
+    }
+
+    if match_any.is_empty() && not_match.is_empty() {
+        return None;
+    }
+
+    // Preserve 100% backward-compatible plain string emission for simple single-regex predicates.
+    if !nullable && length_guards.is_empty() && not_match.is_empty() && match_any.len() == 1 {
+        return match_any.into_iter().next();
+    }
+
+    let length_items: Vec<String> = length_guards
+        .iter()
+        .map(|(op, value)| format!("{{ op = \"{op}\", value = {value} }}"))
+        .collect();
+    Some(format!(
+        "{{ __kamacite_predicate = \"v1\", nullable = {nullable}, length_guards = [{}], match_any = [{}], not_match = [{}] }}",
+        length_items.join(", "),
+        match_any.join(", "),
+        not_match.join(", "),
+    ))
+}
+
+fn split_top_level_binary_op(text: &str, op_byte: u8) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut index = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+
+    while index < bytes.len() {
+        if let Some(next) = skip_comment_or_string(text, index) {
+            index = next;
+            continue;
+        }
+        match bytes[index] {
+            b'(' => paren_depth = paren_depth.saturating_add(1),
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth = bracket_depth.saturating_add(1),
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'{' => brace_depth = brace_depth.saturating_add(1),
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b if b == op_byte
+                && paren_depth == 0
+                && bracket_depth == 0
+                && brace_depth == 0
+                && bytes.get(index + 1) == Some(&op_byte) =>
+            {
+                parts.push(text[start..index].trim());
+                index += 2;
+                start = index;
+                continue;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if start <= text.len() {
+        parts.push(text[start..].trim());
+    }
+    parts
+}
+
+fn is_null_check(clause: &str, param: &str) -> bool {
+    let Some((lhs, rhs)) = split_top_level_eq(clause) else {
+        return false;
+    };
+    let lhs = unwrap_outer_parens(lhs);
+    let rhs = unwrap_outer_parens(rhs);
+    (lhs == param && rhs == "null") || (lhs == "null" && rhs == param)
+}
+
+fn split_top_level_eq(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+
+    while index < bytes.len() {
+        if let Some(next) = skip_comment_or_string(text, index) {
+            index = next;
+            continue;
+        }
+        match bytes[index] {
+            b'(' => paren_depth = paren_depth.saturating_add(1),
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth = bracket_depth.saturating_add(1),
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'{' => brace_depth = brace_depth.saturating_add(1),
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'=' if paren_depth == 0
+                && bracket_depth == 0
+                && brace_depth == 0
+                && bytes.get(index + 1) == Some(&b'=') =>
+            {
+                return Some((text[..index].trim(), text[index + 2..].trim()));
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+fn is_string_type_check(clause: &str, param: &str) -> bool {
+    if matches_path_at(clause, 0, IS_STRING_PATH) {
+        let rest = unwrap_outer_parens(strip_leading_ws_and_comments(
+            &clause[IS_STRING_PATH.len()..],
+        ));
+        return rest == param;
+    }
+    if let Some((lhs, rhs)) = split_top_level_pipe(clause) {
+        return unwrap_outer_parens(lhs) == param && unwrap_outer_parens(rhs) == IS_STRING_PATH;
+    }
+    false
+}
+
+fn parse_length_guard(clause: &str, param: &str) -> Option<(&'static str, usize)> {
+    let (lhs, op_str, rhs) = split_top_level_comparison(clause)?;
+    let lhs = unwrap_outer_parens(lhs);
+    let rhs = unwrap_outer_parens(rhs);
+
+    if is_string_length_of(lhs, param) {
+        let value = parse_ascii_uint(rhs)?;
+        let op = match op_str {
+            ">" => "gt",
+            ">=" => "ge",
+            "<" => "lt",
+            "<=" => "le",
+            "==" => "eq",
+            _ => return None,
+        };
+        return Some((op, value));
+    }
+    if is_string_length_of(rhs, param) {
+        let value = parse_ascii_uint(lhs)?;
+        let op = match op_str {
+            ">" => "lt",
+            ">=" => "le",
+            "<" => "gt",
+            "<=" => "ge",
+            "==" => "eq",
+            _ => return None,
+        };
+        return Some((op, value));
+    }
+    None
+}
+
+fn is_string_length_of(expr: &str, param: &str) -> bool {
+    let expr = unwrap_outer_parens(expr);
+    if matches_path_at(expr, 0, STRING_LENGTH_PATH) {
+        let rest = unwrap_outer_parens(strip_leading_ws_and_comments(
+            &expr[STRING_LENGTH_PATH.len()..],
+        ));
+        return rest == param;
+    }
+    if let Some((lhs, rhs)) = split_top_level_pipe(expr) {
+        return unwrap_outer_parens(lhs) == param && unwrap_outer_parens(rhs) == STRING_LENGTH_PATH;
+    }
+    false
+}
+
+fn split_top_level_comparison(text: &str) -> Option<(&str, &'static str, &str)> {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+
+    while index < bytes.len() {
+        if let Some(next) = skip_comment_or_string(text, index) {
+            index = next;
+            continue;
+        }
+        match bytes[index] {
+            b'(' => paren_depth = paren_depth.saturating_add(1),
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth = bracket_depth.saturating_add(1),
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'{' => brace_depth = brace_depth.saturating_add(1),
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            _ if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                let slice = &text[index..];
+                if slice.starts_with(">=") {
+                    return Some((text[..index].trim(), ">=", text[index + 2..].trim()));
+                }
+                if slice.starts_with("<=") {
+                    return Some((text[..index].trim(), "<=", text[index + 2..].trim()));
+                }
+                if slice.starts_with("==") {
+                    return Some((text[..index].trim(), "==", text[index + 2..].trim()));
+                }
+                if slice.starts_with('>') {
+                    let prev = index.checked_sub(1).and_then(|pos| bytes.get(pos)).copied();
+                    if !matches!(prev, Some(b'|' | b'=')) {
+                        return Some((text[..index].trim(), ">", text[index + 1..].trim()));
+                    }
+                }
+                if slice.starts_with('<') {
+                    return Some((text[..index].trim(), "<", text[index + 1..].trim()));
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+fn parse_ascii_uint(raw: &str) -> Option<usize> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<usize>().ok()
+}
+
+fn parse_negated_is_match_expr(clause: &str, param_name: Option<&str>) -> Option<String> {
+    let trimmed = unwrap_outer_parens(clause);
+    let after_bang = trimmed.strip_prefix('!')?;
+    if after_bang.starts_with('=') {
+        return None;
+    }
+    let inner = unwrap_outer_parens(after_bang);
+    parse_is_match_expr(inner, param_name)
+}
+
+fn parse_is_match_expr(clause: &str, param_name: Option<&str>) -> Option<String> {
+    let trimmed = unwrap_outer_parens(clause);
+    if matches_path_at(trimmed, 0, IS_MATCH_PATH) {
+        let rest = strip_leading_ws_and_comments(&trimmed[IS_MATCH_PATH.len()..]);
+        let (pat_expr, consumed) = parse_nickel_atom_expr(rest)?;
+        let pat = pat_expr.trim();
+        if pat.is_empty() || param_name.is_some_and(|p| pat == p) {
+            return None;
+        }
+        let trailing = unwrap_outer_parens(&rest[consumed..]);
+        match param_name {
+            Some(param) if trailing == param => return Some(pat.to_string()),
+            None if trailing.is_empty() => return Some(pat.to_string()),
+            _ => return None,
+        }
+    }
+    if let Some((lhs, rhs)) = split_top_level_pipe(trimmed) {
+        let lhs = unwrap_outer_parens(lhs);
+        let rhs = unwrap_outer_parens(rhs);
+        if param_name.is_some_and(|p| lhs == p) && matches_path_at(rhs, 0, IS_MATCH_PATH) {
+            let rest = strip_leading_ws_and_comments(&rhs[IS_MATCH_PATH.len()..]);
+            let (pat_expr, consumed) = parse_nickel_atom_expr(rest)?;
+            let pat = pat_expr.trim();
+            let trailing = strip_leading_ws_and_comments(&rest[consumed..]).trim();
+            if !pat.is_empty() && trailing.is_empty() && param_name.is_none_or(|p| pat != p) {
+                return Some(pat.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn split_top_level_pipe(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+
+    while index < bytes.len() {
+        if let Some(next) = skip_comment_or_string(text, index) {
+            index = next;
+            continue;
+        }
+        match bytes[index] {
+            b'(' => paren_depth = paren_depth.saturating_add(1),
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth = bracket_depth.saturating_add(1),
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'{' => brace_depth = brace_depth.saturating_add(1),
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'|' if paren_depth == 0
+                && bracket_depth == 0
+                && brace_depth == 0
+                && bytes.get(index + 1) == Some(&b'>') =>
+            {
+                return Some((text[..index].trim(), text[index + 2..].trim()));
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+fn contains_path_outside_strings(text: &str, path: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some(next) = skip_comment_or_string(text, index) {
+            index = next;
+            continue;
+        }
+        if matches_path_at(text, index, path) {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn escape_nickel_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '%' => out.push_str("\\%"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn extract_predicate_argument(expr: &str) -> Option<&str> {
@@ -250,35 +817,6 @@ fn parse_fun_lambda(expr: &str) -> Option<(&str, &str)> {
     let after_param = strip_leading_ws_and_comments(&after_fun[param_end..]);
     let body = after_param.strip_prefix("=>")?.trim();
     (!body.is_empty()).then_some((param, body))
-}
-
-fn collect_is_match_patterns(body: &str, param_name: Option<&str>) -> Vec<String> {
-    let bytes = body.as_bytes();
-    let mut patterns = Vec::new();
-    let mut index = 0;
-
-    while index < bytes.len() {
-        if let Some(next) = skip_comment_or_string(body, index) {
-            index = next;
-            continue;
-        }
-        if matches_path_at(body, index, IS_MATCH_PATH) {
-            let after_call = index + IS_MATCH_PATH.len();
-            let rest = strip_leading_ws_and_comments(&body[after_call..]);
-            if let Some((pat_expr, consumed)) = parse_nickel_atom_expr(rest) {
-                let pat = pat_expr.trim();
-                let is_bound_param = param_name.is_some_and(|param| pat == param);
-                if !pat.is_empty() && !is_bound_param && !patterns.iter().any(|p| p == pat) {
-                    patterns.push(pat.to_string());
-                }
-                let offset = body.len().saturating_sub(rest.len());
-                index = offset.saturating_add(consumed);
-                continue;
-            }
-        }
-        index += 1;
-    }
-    patterns
 }
 
 fn parse_nickel_atom_expr(text: &str) -> Option<(&str, usize)> {
@@ -491,5 +1029,87 @@ let local_cfg = { extra = 1 } in
     fn returns_none_when_no_from_predicate_binding_exists() {
         let broken = "let x = unknown_symbol in { a = x }\n";
         assert!(build_from_predicate_wrapper(broken).is_none());
+    }
+
+    #[test]
+    fn rewrites_nullable_length_disjunction_and_negated_path_predicates() {
+        let source = r#"
+{
+  OptionalBlake3Hex = std.contract.from_predicate (fun value =>
+    value == null || (std.is_string value && std.string.is_match "^[0-9a-f]{64}$" value)
+  ),
+  SafePolicyPath = std.contract.from_predicate (fun value =>
+    std.is_string value
+    && std.string.length value > 0
+    && std.string.is_match "^[.A-Za-z0-9][A-Za-z0-9._/-]*$" value
+  ),
+  SafeRelativePath = std.contract.from_predicate (fun value =>
+    std.is_string value
+    && std.string.length value > 0
+    && (
+      std.string.is_match "^[A-Za-z0-9][A-Za-z0-9._/-]*$" value
+      || std.string.is_match "^\\.cairn(/[A-Za-z0-9][A-Za-z0-9._/-]*)?$" value
+    )
+  ),
+  RootRelativePath = std.contract.from_predicate (fun value =>
+    std.is_string value
+    && std.string.length value > 0
+    && !(std.string.is_match "^/" value)
+    && !(std.string.is_match "(^|/)\\.\\.(/|$)" value)
+  ),
+}
+"#;
+        let wrapped = build_from_predicate_wrapper(source).expect("expected wrapper");
+        assert!(wrapped.contains(
+            r#"OptionalBlake3Hex = { __kamacite_predicate = "v1", nullable = true, length_guards = [], match_any = ["^[0-9a-f]{64}$"], not_match = [] },"#
+        ));
+        assert!(wrapped.contains(
+            r#"SafePolicyPath = { __kamacite_predicate = "v1", nullable = false, length_guards = [{ op = "gt", value = 0 }], match_any = ["^[.A-Za-z0-9][A-Za-z0-9._/-]*$"], not_match = [] },"#
+        ));
+        assert!(wrapped.contains(
+            r#"SafeRelativePath = { __kamacite_predicate = "v1", nullable = false, length_guards = [{ op = "gt", value = 0 }], match_any = ["^[A-Za-z0-9][A-Za-z0-9._/-]*$", "^\\.cairn(/[A-Za-z0-9][A-Za-z0-9._/-]*)?$"], not_match = [] },"#
+        ));
+        assert!(wrapped.contains(
+            r#"RootRelativePath = { __kamacite_predicate = "v1", nullable = false, length_guards = [{ op = "gt", value = 0 }], match_any = [], not_match = ["^/", "(^|/)\\.\\.(/|$)"] },"#
+        ));
+    }
+
+    #[test]
+    fn extracts_let_bound_preamble_predicates_when_record_exports_schemas() {
+        let source = r#"
+let NonEmptyString = std.contract.from_predicate (fun value =>
+  std.is_string value && std.string.length value > 0
+) in
+let Blake3Hex = std.contract.from_predicate (fun value =>
+  std.is_string value && std.string.is_match "^[0-9a-f]{64}$" value
+) in
+let OptionalStoreId = std.contract.from_predicate (fun value =>
+  value == null || (std.is_string value && std.string.is_match "^[a-z0-9][a-z0-9._-]*$" value)
+) in
+let Schema = { id | OptionalStoreId, digest | Blake3Hex } in
+{
+  Schema = Schema,
+}
+"#;
+        let wrapped = build_from_predicate_wrapper(source).expect("expected wrapper");
+        assert!(wrapped.contains("  Blake3Hex = \"^[0-9a-f]{64}$\","));
+        assert!(
+            wrapped
+                .contains("  OptionalStoreId = { __kamacite_predicate = \"v1\", nullable = true")
+        );
+        assert!(!wrapped.contains("  NonEmptyString ="));
+    }
+
+    #[test]
+    fn marks_unsupported_clause_combined_with_is_match_for_fail_closed_codegen() {
+        let source = r#"
+{
+  Weakened = std.contract.from_predicate (fun value =>
+    std.is_string value && std.string.is_match "^[a-z]+$" value && value != "admin"
+  ),
+}
+"#;
+        let wrapped = build_from_predicate_wrapper(source).expect("expected wrapper");
+        assert!(wrapped.contains("unsupported = true"));
     }
 }

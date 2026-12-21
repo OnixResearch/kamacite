@@ -138,6 +138,114 @@ pub enum RegexSegment {
         delimiter: u8,
         min_groups: usize,
     },
+    /// Trailing optional deterministic group `(...)?` (e.g. `(/[A-Za-z0-9][A-Za-z0-9._/-]*)?`).
+    OptionalGroup(Vec<RegexSegment>),
+}
+
+/// Admitted ASCII byte-length comparison operator in Nickel length conjunctions.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum LengthOp {
+    Gt,
+    Ge,
+    Lt,
+    Le,
+    Eq,
+}
+
+impl LengthOp {
+    pub const fn matches(self, len: usize, bound: usize) -> bool {
+        match self {
+            Self::Gt => len > bound,
+            Self::Ge => len >= bound,
+            Self::Lt => len < bound,
+            Self::Le => len <= bound,
+            Self::Eq => len == bound,
+        }
+    }
+
+    const fn symbol(self) -> &'static str {
+        match self {
+            Self::Gt => ">",
+            Self::Ge => ">=",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Eq => "==",
+        }
+    }
+}
+
+/// Admitted ASCII byte-length guard (e.g. `std.string.length value > 0`).
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct LengthGuard {
+    pub op: LengthOp,
+    pub value: usize,
+}
+
+impl LengthGuard {
+    pub const fn matches(self, len: usize) -> bool {
+        self.op.matches(len, self.value)
+    }
+}
+
+/// Admitted negated path-traversal guard (e.g. `!(std.string.is_match "^/" value)`).
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum NegatedPathGuard {
+    /// `!(std.string.is_match "^/" value)` — rejects absolute paths starting with `/`.
+    NoLeadingSlash,
+    /// `!(std.string.is_match "(^|/)\\.\\.(/|$)" value)` — rejects any `..` path segment.
+    NoParentDirSegment,
+}
+
+impl NegatedPathGuard {
+    pub fn matches(self, bytes: &[u8]) -> bool {
+        match self {
+            Self::NoLeadingSlash => !bytes.starts_with(b"/"),
+            Self::NoParentDirSegment => !bytes.split(|&b| b == b'/').any(|part| part == b".."),
+        }
+    }
+
+    const fn display_pattern(self) -> &'static str {
+        match self {
+            Self::NoLeadingSlash => "!^/",
+            Self::NoParentDirSegment => "!(^|/)\\.\\.(/|$)",
+        }
+    }
+}
+
+/// Complete parsed domain-type contract predicate specification.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct DomainPredicateSpec {
+    pub display_pattern: String,
+    pub nullable: bool,
+    pub length_guards: Vec<LengthGuard>,
+    pub match_any: Vec<AnchoredRegexSpec>,
+    pub negated_guards: Vec<NegatedPathGuard>,
+}
+
+impl DomainPredicateSpec {
+    /// Pure reference evaluator for the non-null string predicate.
+    pub fn matches(&self, input: &str) -> bool {
+        let bytes = input.as_bytes();
+        if !self.length_guards.iter().all(|g| g.matches(bytes.len())) {
+            return false;
+        }
+        if !self.negated_guards.iter().all(|g| g.matches(bytes)) {
+            return false;
+        }
+        if self.match_any.is_empty() {
+            true
+        } else {
+            self.match_any.iter().any(|spec| spec.matches(input))
+        }
+    }
+
+    /// Pure reference evaluator for nullable (`Option<&str>`) contracts.
+    pub fn matches_optional(&self, input: Option<&str>) -> bool {
+        match input {
+            None => self.nullable,
+            Some(s) => self.matches(s),
+        }
+    }
 }
 
 /// Parsed, canonicalized anchored ASCII regex specification.
@@ -150,80 +258,88 @@ pub struct AnchoredRegexSpec {
 impl AnchoredRegexSpec {
     /// Pure reference evaluator for this parsed anchored ASCII regex spec.
     pub fn matches(&self, input: &str) -> bool {
-        let mut rest = input.as_bytes();
-        let last_idx = self.segments.len().saturating_sub(1);
-        for (idx, segment) in self.segments.iter().enumerate() {
-            let is_last = idx == last_idx;
-            match segment {
-                RegexSegment::Literal(lit) => {
-                    let Some(next) = rest.strip_prefix(lit.as_bytes()) else {
-                        return false;
-                    };
-                    rest = next;
-                }
-                RegexSegment::CharClass { class, quantifier } => match quantifier {
-                    Quantifier::Exact(len) => {
-                        if is_last {
-                            return rest.len() == *len
-                                && rest.iter().all(|&b| class.contains_byte(b));
-                        }
-                        if rest.len() < *len {
-                            return false;
-                        }
-                        let (seg, next) = rest.split_at(*len);
-                        if !seg.iter().all(|&b| class.contains_byte(b)) {
-                            return false;
-                        }
-                        rest = next;
+        matches_segments(&self.segments, input.as_bytes())
+    }
+}
+
+fn matches_segments(segments: &[RegexSegment], mut rest: &[u8]) -> bool {
+    let last_idx = segments.len().saturating_sub(1);
+    for (idx, segment) in segments.iter().enumerate() {
+        let is_last = idx == last_idx;
+        match segment {
+            RegexSegment::Literal(lit) => {
+                let Some(next) = rest.strip_prefix(lit.as_bytes()) else {
+                    return false;
+                };
+                rest = next;
+            }
+            RegexSegment::CharClass { class, quantifier } => match quantifier {
+                Quantifier::Exact(len) => {
+                    if is_last {
+                        return rest.len() == *len && rest.iter().all(|&b| class.contains_byte(b));
                     }
-                    _ => {
-                        if is_last {
-                            return quantifier.matches_len(rest.len())
-                                && rest.iter().all(|&b| class.contains_byte(b));
-                        }
-                        let seg_len = rest.iter().take_while(|&&b| class.contains_byte(b)).count();
-                        if !quantifier.matches_len(seg_len) {
-                            return false;
-                        }
-                        rest = &rest[seg_len..];
-                    }
-                },
-                RegexSegment::DelimitedRepeat {
-                    class,
-                    elem_quantifier,
-                    delimiter,
-                    min_groups,
-                } => {
-                    let (seg, next) = if is_last {
-                        (rest, &[][..])
-                    } else {
-                        let seg_len = rest
-                            .iter()
-                            .take_while(|&&b| b == *delimiter || class.contains_byte(b))
-                            .count();
-                        rest.split_at(seg_len)
-                    };
-                    if seg.is_empty() {
+                    if rest.len() < *len {
                         return false;
                     }
-                    let mut groups = 0usize;
-                    for part in seg.split(|&b| b == *delimiter) {
-                        if !elem_quantifier.matches_len(part.len())
-                            || !part.iter().all(|&b| class.contains_byte(b))
-                        {
-                            return false;
-                        }
-                        groups += 1;
-                    }
-                    if groups < *min_groups {
+                    let (seg, next) = rest.split_at(*len);
+                    if !seg.iter().all(|&b| class.contains_byte(b)) {
                         return false;
                     }
                     rest = next;
                 }
+                _ => {
+                    if is_last {
+                        return quantifier.matches_len(rest.len())
+                            && rest.iter().all(|&b| class.contains_byte(b));
+                    }
+                    let seg_len = rest.iter().take_while(|&&b| class.contains_byte(b)).count();
+                    if !quantifier.matches_len(seg_len) {
+                        return false;
+                    }
+                    rest = &rest[seg_len..];
+                }
+            },
+            RegexSegment::DelimitedRepeat {
+                class,
+                elem_quantifier,
+                delimiter,
+                min_groups,
+            } => {
+                let (seg, next) = if is_last {
+                    (rest, &[][..])
+                } else {
+                    let seg_len = rest
+                        .iter()
+                        .take_while(|&&b| b == *delimiter || class.contains_byte(b))
+                        .count();
+                    rest.split_at(seg_len)
+                };
+                if seg.is_empty() {
+                    return false;
+                }
+                let mut groups = 0usize;
+                for part in seg.split(|&b| b == *delimiter) {
+                    if !elem_quantifier.matches_len(part.len())
+                        || !part.iter().all(|&b| class.contains_byte(b))
+                    {
+                        return false;
+                    }
+                    groups += 1;
+                }
+                if groups < *min_groups {
+                    return false;
+                }
+                rest = next;
+            }
+            RegexSegment::OptionalGroup(inner) => {
+                if rest.is_empty() {
+                    return true;
+                }
+                return matches_segments(inner, rest);
             }
         }
-        rest.is_empty()
     }
+    rest.is_empty()
 }
 
 /// Options controlling `generate_domain_types_with_options`.
@@ -298,16 +414,16 @@ struct ResolvedContract {
     type_name: String,
     binding_name: String,
     source_path: String,
-    spec: AnchoredRegexSpec,
+    spec: DomainPredicateSpec,
 }
 
 /// Parses an anchored ASCII regex pattern into an admitted deterministic
 /// multi-segment [`AnchoredRegexSpec`].
 ///
 /// Admits finite deterministic sequences of ASCII literals, quantified ASCII
-/// character classes, and delimited repeating char-class groups
+/// character classes, delimited repeating char-class groups
 /// (`<class><quant>(<delim><class><quant>)*` or `+` with `<delim>` disjoint
-/// from `<class>`).
+/// from `<class>`), and trailing optional deterministic groups `(...)?`.
 ///
 /// Fails closed with a descriptive [`Diagnostic`] on unanchored patterns,
 /// non-ASCII bytes, alternation, arbitrary groups, lookaround, backreferences,
@@ -349,7 +465,20 @@ pub fn parse_anchored_ascii_regex(
         ));
     }
 
-    let bytes = inner.as_bytes();
+    let segments = parse_regex_segments(inner.as_bytes(), true, &regex_err)?;
+    validate_segment_determinism(&segments, &regex_err)?;
+
+    Ok(AnchoredRegexSpec {
+        raw_pattern: pattern.to_string(),
+        segments,
+    })
+}
+
+fn parse_regex_segments(
+    bytes: &[u8],
+    allow_optional_group: bool,
+    regex_err: &dyn Fn(String) -> Diagnostic,
+) -> Result<Vec<RegexSegment>, Diagnostic> {
     let mut index = 0usize;
     let mut segments: Vec<RegexSegment> = Vec::new();
 
@@ -363,18 +492,47 @@ pub fn parse_anchored_ascii_regex(
                 )));
             }
             b'(' => {
-                let (delimited, after_group) =
-                    parse_delimited_repeat_group(bytes, index, &mut segments, &regex_err)?;
-                segments.push(delimited);
-                index = after_group;
+                let close_idx = find_matching_regex_paren(bytes, index, regex_err)?;
+                match bytes.get(close_idx + 1).copied() {
+                    Some(b'?') => {
+                        if !allow_optional_group {
+                            return Err(regex_err(
+                                "nested optional groups `(...)?` are not supported".to_string(),
+                            ));
+                        }
+                        reject_lazy_modifier(bytes, close_idx + 2, regex_err)?;
+                        let group_bytes = &bytes[index + 1..close_idx];
+                        if group_bytes.is_empty() {
+                            return Err(regex_err(
+                                "empty optional group `()?` is not supported".to_string(),
+                            ));
+                        }
+                        if group_bytes.first() == Some(&b'?') {
+                            return Err(regex_err(
+                                "lookaround or non-capturing group `(?...)` is not supported in domain-type pattern"
+                                    .to_string(),
+                            ));
+                        }
+                        let inner = parse_regex_segments(group_bytes, false, regex_err)?;
+                        validate_segment_determinism(&inner, regex_err)?;
+                        segments.push(RegexSegment::OptionalGroup(inner));
+                        index = close_idx + 2;
+                    }
+                    _ => {
+                        let (delimited, after_group) =
+                            parse_delimited_repeat_group(bytes, index, &mut segments, regex_err)?;
+                        segments.push(delimited);
+                        index = after_group;
+                    }
+                }
             }
             b'[' | b'.' => {
                 let (class, after_atom) = if byte == b'.' {
                     (CharClass::AnyNonNewline, index + 1)
                 } else {
-                    parse_char_class(bytes, index, &regex_err)?
+                    parse_char_class(bytes, index, regex_err)?
                 };
-                let (quantifier, after_quant) = parse_quantifier(bytes, after_atom, &regex_err)?;
+                let (quantifier, after_quant) = parse_quantifier(bytes, after_atom, regex_err)?;
                 segments.push(RegexSegment::CharClass { class, quantifier });
                 index = after_quant;
             }
@@ -418,12 +576,45 @@ pub fn parse_anchored_ascii_regex(
         }
     }
 
-    validate_segment_determinism(&segments, &regex_err)?;
+    Ok(segments)
+}
 
-    Ok(AnchoredRegexSpec {
-        raw_pattern: pattern.to_string(),
-        segments,
-    })
+fn find_matching_regex_paren(
+    bytes: &[u8],
+    open_idx: usize,
+    regex_err: &dyn Fn(String) -> Diagnostic,
+) -> Result<usize, Diagnostic> {
+    let mut index = open_idx + 1;
+    let mut in_class = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\\' {
+            index = index.saturating_add(2);
+            continue;
+        }
+        if in_class {
+            if byte == b']' {
+                in_class = false;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'[' => in_class = true,
+            b'(' => {
+                return Err(regex_err(
+                    "nested parenthesized groups are not supported in domain-type pattern"
+                        .to_string(),
+                ));
+            }
+            b')' => return Ok(index),
+            _ => {}
+        }
+        index += 1;
+    }
+    Err(regex_err(
+        "unterminated parenthesized group `(`".to_string(),
+    ))
 }
 
 fn push_literal_byte(segments: &mut Vec<RegexSegment>, byte: u8) {
@@ -564,16 +755,19 @@ fn validate_segment_determinism(
         let [current, next] = pair else {
             continue;
         };
+        let next_literal_first = match next {
+            RegexSegment::Literal(lit) => lit.as_bytes().first().copied(),
+            RegexSegment::OptionalGroup(inner) => match inner.first() {
+                Some(RegexSegment::Literal(lit)) => lit.as_bytes().first().copied(),
+                _ => None,
+            },
+            _ => None,
+        };
         match current {
             RegexSegment::Literal(_) => {}
             RegexSegment::CharClass { quantifier, .. } if quantifier.is_fixed_len() => {}
-            RegexSegment::CharClass { class, .. } => match next {
-                RegexSegment::Literal(lit) => {
-                    let Some(&first_byte) = lit.as_bytes().first() else {
-                        return Err(regex_err(
-                            "empty literal separator after variable-length segment".to_string(),
-                        ));
-                    };
+            RegexSegment::CharClass { class, .. } => match next_literal_first {
+                Some(first_byte) => {
                     if class.contains_byte(first_byte) {
                         return Err(regex_err(format!(
                             "literal separator starting with `{}` overlaps preceding variable-length character class",
@@ -581,7 +775,7 @@ fn validate_segment_determinism(
                         )));
                     }
                 }
-                _ => {
+                None => {
                     return Err(regex_err(
                         "adjacent variable-length regex segments require a disjoint literal separator"
                             .to_string(),
@@ -590,13 +784,8 @@ fn validate_segment_determinism(
             },
             RegexSegment::DelimitedRepeat {
                 class, delimiter, ..
-            } => match next {
-                RegexSegment::Literal(lit) => {
-                    let Some(&first_byte) = lit.as_bytes().first() else {
-                        return Err(regex_err(
-                            "empty literal separator after delimited repeating segment".to_string(),
-                        ));
-                    };
+            } => match next_literal_first {
+                Some(first_byte) => {
                     if class.contains_byte(first_byte) || first_byte == *delimiter {
                         return Err(regex_err(format!(
                             "literal separator starting with `{}` overlaps preceding delimited repeating segment",
@@ -604,13 +793,18 @@ fn validate_segment_determinism(
                         )));
                     }
                 }
-                _ => {
+                None => {
                     return Err(regex_err(
                         "delimited repeating segment must be at end of pattern or followed by a disjoint literal separator"
                             .to_string(),
                     ));
                 }
             },
+            RegexSegment::OptionalGroup(_) => {
+                return Err(regex_err(
+                    "optional group `(...)?` is only supported at the end of a pattern".to_string(),
+                ));
+            }
         }
     }
     Ok(())
@@ -901,7 +1095,7 @@ pub fn generate_domain_types_with_options(
             type_name: contract.type_name.clone(),
             binding_name: contract.binding_name.clone(),
             source_path: contract.source_path.clone(),
-            pattern: contract.spec.raw_pattern.clone(),
+            pattern: contract.spec.display_pattern.clone(),
         })
         .collect();
 
@@ -1044,6 +1238,172 @@ fn render_cargo_toml(crate_name: &str) -> String {
     out
 }
 
+#[derive(Deserialize)]
+struct StructuredLengthGuardPayload {
+    op: String,
+    value: usize,
+}
+
+#[derive(Deserialize)]
+struct StructuredPredicatePayload {
+    #[serde(rename = "__kamacite_predicate")]
+    version: String,
+    #[serde(default)]
+    unsupported: bool,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    nullable: bool,
+    #[serde(default)]
+    length_guards: Vec<StructuredLengthGuardPayload>,
+    #[serde(default)]
+    match_any: Vec<String>,
+    #[serde(default)]
+    not_match: Vec<String>,
+}
+
+fn parse_structured_predicate_binding(
+    binding_name: &str,
+    source_path: &str,
+    value_json: &str,
+) -> Option<Result<DomainPredicateSpec, Diagnostic>> {
+    let parsed_value: serde_json::Value = serde_json::from_str(value_json).ok()?;
+    let obj = parsed_value.as_object()?;
+    if !obj.contains_key("__kamacite_predicate") {
+        return None;
+    }
+
+    let pred_err = |message: String| {
+        Diagnostic::new(
+            DiagnosticCode::UnsupportedClaim,
+            REQUIREMENT_CODEGEN_REGEX,
+            "vein.codegen.predicate",
+            message,
+        )
+        .with_detail("binding", binding_name.to_string())
+        .with_detail("path", source_path.to_string())
+    };
+
+    let payload: StructuredPredicatePayload = match serde_json::from_value(parsed_value) {
+        Ok(p) => p,
+        Err(error) => {
+            return Some(Err(pred_err(format!(
+                "malformed structured Nickel predicate payload: {error}"
+            ))));
+        }
+    };
+    if payload.version != "v1" {
+        return Some(Err(pred_err(format!(
+            "unsupported structured Nickel predicate version `{}`",
+            payload.version
+        ))));
+    }
+    if payload.unsupported {
+        let detail = payload
+            .detail
+            .unwrap_or_else(|| "unsupported Nickel predicate clause".to_string());
+        return Some(Err(pred_err(format!(
+            "unsupported Nickel predicate clause in `{binding_name}`: {detail}"
+        ))));
+    }
+
+    let mut length_guards = Vec::with_capacity(payload.length_guards.len());
+    for raw_guard in &payload.length_guards {
+        let op = match raw_guard.op.as_str() {
+            "gt" => LengthOp::Gt,
+            "ge" => LengthOp::Ge,
+            "lt" => LengthOp::Lt,
+            "le" => LengthOp::Le,
+            "eq" => LengthOp::Eq,
+            other => {
+                return Some(Err(pred_err(format!(
+                    "unsupported length guard operator `{other}`"
+                ))));
+            }
+        };
+        length_guards.push(LengthGuard {
+            op,
+            value: raw_guard.value,
+        });
+    }
+
+    let mut match_any = Vec::with_capacity(payload.match_any.len());
+    for pattern in &payload.match_any {
+        match parse_anchored_ascii_regex(binding_name, pattern) {
+            Ok(spec) => match_any.push(spec),
+            Err(diag) => return Some(Err(diag)),
+        }
+    }
+
+    let mut negated_guards = Vec::with_capacity(payload.not_match.len());
+    for neg_pat in &payload.not_match {
+        let guard = match neg_pat.as_str() {
+            "^/" => NegatedPathGuard::NoLeadingSlash,
+            "(^|/)\\.\\.(/|$)" => NegatedPathGuard::NoParentDirSegment,
+            other => {
+                return Some(Err(pred_err(format!(
+                    "unsupported negated regex guard `{other}` (only `^/` and `(^|/)\\.\\.(/|$)` are admitted)"
+                ))));
+            }
+        };
+        if !negated_guards.contains(&guard) {
+            negated_guards.push(guard);
+        }
+    }
+
+    if match_any.is_empty() && negated_guards.is_empty() {
+        return Some(Err(pred_err(
+            "structured predicate must specify at least one regex or path-traversal guard"
+                .to_string(),
+        )));
+    }
+
+    let display_pattern = format_display_pattern(
+        payload.nullable,
+        &length_guards,
+        &match_any,
+        &negated_guards,
+    );
+
+    Some(Ok(DomainPredicateSpec {
+        display_pattern,
+        nullable: payload.nullable,
+        length_guards,
+        match_any,
+        negated_guards,
+    }))
+}
+
+fn format_display_pattern(
+    nullable: bool,
+    length_guards: &[LengthGuard],
+    match_any: &[AnchoredRegexSpec],
+    negated_guards: &[NegatedPathGuard],
+) -> String {
+    if !nullable && length_guards.is_empty() && negated_guards.is_empty() && match_any.len() == 1 {
+        return match_any[0].raw_pattern.clone();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for guard in length_guards {
+        parts.push(format!("len {} {}", guard.op.symbol(), guard.value));
+    }
+    for guard in negated_guards {
+        parts.push(guard.display_pattern().to_string());
+    }
+    if match_any.len() == 1 {
+        parts.push(match_any[0].raw_pattern.clone());
+    } else if match_any.len() > 1 {
+        let alts: Vec<&str> = match_any.iter().map(|s| s.raw_pattern.as_str()).collect();
+        parts.push(format!("({})", alts.join(" || ")));
+    }
+    let core = parts.join(" && ");
+    if nullable {
+        format!("null || ({core})")
+    } else {
+        core
+    }
+}
+
 fn resolve_contracts(
     manifest: &NickelContractsManifest,
 ) -> Result<Vec<ResolvedContract>, Vec<Diagnostic>> {
@@ -1064,25 +1424,53 @@ fn resolve_contracts(
             continue;
         }
         for binding in &file.bindings {
-            if binding.regex_patterns.is_empty() {
-                continue;
-            }
-            if binding.regex_patterns.len() > 1 {
-                diagnostics.push(
-                    Diagnostic::new(
-                        DiagnosticCode::AmbiguousClaim,
-                        REQUIREMENT_CODEGEN_REGEX,
-                        "vein.codegen.binding.regex_patterns",
-                        "domain-type binding declares multiple regex patterns; expected exactly one",
-                    )
-                    .with_detail("binding", binding.name.clone())
-                    .with_detail("path", file.source_envelope.path.clone()),
-                );
-                continue;
-            }
-            let Some(pattern) = binding.regex_patterns.first() else {
-                continue;
+            let spec = if let Some(structured_result) = parse_structured_predicate_binding(
+                &binding.name,
+                &file.source_envelope.path,
+                &binding.value_json,
+            ) {
+                match structured_result {
+                    Ok(spec) => spec,
+                    Err(diagnostic) => {
+                        diagnostics.push(diagnostic);
+                        continue;
+                    }
+                }
+            } else {
+                if binding.regex_patterns.is_empty() {
+                    continue;
+                }
+                if binding.regex_patterns.len() > 1 {
+                    diagnostics.push(
+                        Diagnostic::new(
+                            DiagnosticCode::AmbiguousClaim,
+                            REQUIREMENT_CODEGEN_REGEX,
+                            "vein.codegen.binding.regex_patterns",
+                            "domain-type binding declares multiple regex patterns; expected exactly one",
+                        )
+                        .with_detail("binding", binding.name.clone())
+                        .with_detail("path", file.source_envelope.path.clone()),
+                    );
+                    continue;
+                }
+                let Some(pattern) = binding.regex_patterns.first() else {
+                    continue;
+                };
+                match parse_anchored_ascii_regex(&binding.name, pattern) {
+                    Ok(regex_spec) => DomainPredicateSpec {
+                        display_pattern: regex_spec.raw_pattern.clone(),
+                        nullable: false,
+                        length_guards: Vec::new(),
+                        match_any: vec![regex_spec],
+                        negated_guards: Vec::new(),
+                    },
+                    Err(diagnostic) => {
+                        diagnostics.push(diagnostic);
+                        continue;
+                    }
+                }
             };
+
             let type_name = match normalize_type_name(&binding.name) {
                 Ok(name) => name,
                 Err(diagnostic) => {
@@ -1090,15 +1478,8 @@ fn resolve_contracts(
                     continue;
                 }
             };
-            let spec = match parse_anchored_ascii_regex(&binding.name, pattern) {
-                Ok(spec) => spec,
-                Err(diagnostic) => {
-                    diagnostics.push(diagnostic);
-                    continue;
-                }
-            };
             if let Some(existing) = by_type_name.get(&type_name) {
-                if existing.spec.raw_pattern != spec.raw_pattern {
+                if existing.spec != spec {
                     diagnostics.push(
                         Diagnostic::new(
                             DiagnosticCode::DuplicateArtifactIdentity,
@@ -1107,8 +1488,8 @@ fn resolve_contracts(
                             "conflicting domain-type definitions for the same normalized type name",
                         )
                         .with_detail("type_name", type_name)
-                        .with_detail("first_pattern", existing.spec.raw_pattern.clone())
-                        .with_detail("second_pattern", spec.raw_pattern),
+                        .with_detail("first_pattern", existing.spec.display_pattern.clone())
+                        .with_detail("second_pattern", spec.display_pattern),
                     );
                 }
                 continue;
@@ -1276,45 +1657,92 @@ fn render_rust_module(contracts: &[ResolvedContract], include_serde: bool) -> St
     out
 }
 
-fn segment_byte_fn_name(spec: &AnchoredRegexSpec, seg_idx: usize) -> String {
-    let class_count = spec
-        .segments
+fn count_segment_char_classes(segments: &[RegexSegment]) -> usize {
+    segments
         .iter()
-        .filter(|seg| segment_char_class(seg).is_some())
-        .count();
-    if class_count <= 1 {
+        .map(|seg| match seg {
+            RegexSegment::Literal(_) => 0,
+            RegexSegment::CharClass { .. } | RegexSegment::DelimitedRepeat { .. } => 1,
+            RegexSegment::OptionalGroup(inner) => count_segment_char_classes(inner),
+        })
+        .sum()
+}
+
+fn rust_byte_fn_name(prefix: &str, seg_idx: usize, use_simple_name: bool) -> String {
+    if use_simple_name {
         "is_valid_byte".to_string()
-    } else {
+    } else if prefix.is_empty() {
         format!("is_valid_seg_{seg_idx}_byte")
+    } else {
+        format!("is_valid_{prefix}_seg_{seg_idx}_byte")
+    }
+}
+
+fn render_rust_segment_byte_fns(
+    out: &mut String,
+    segments: &[RegexSegment],
+    prefix: &str,
+    use_simple_name: bool,
+) {
+    for (seg_idx, segment) in segments.iter().enumerate() {
+        match segment {
+            RegexSegment::OptionalGroup(inner) => {
+                let sub_prefix = if prefix.is_empty() {
+                    format!("opt_{seg_idx}")
+                } else {
+                    format!("{prefix}_opt_{seg_idx}")
+                };
+                render_rust_segment_byte_fns(out, inner, &sub_prefix, false);
+            }
+            _ => {
+                if let Some(class) = segment_char_class(segment) {
+                    let fn_name = rust_byte_fn_name(prefix, seg_idx, use_simple_name);
+                    out.push_str("\n    #[inline]\n");
+                    let _ = writeln!(out, "    pub const fn {fn_name}(b: u8) -> bool {{");
+                    let _ = writeln!(out, "        {}", render_rust_char_class_expr(class));
+                    out.push_str("    }\n");
+                }
+            }
+        }
     }
 }
 
 fn render_rust_newtype(out: &mut String, contract: &ResolvedContract, include_serde: bool) {
     let name = &contract.type_name;
-    let pattern_lit = escape_rust_string(&contract.spec.raw_pattern);
+    let pattern_lit = escape_rust_string(&contract.spec.display_pattern);
+    let single_alt_simple = contract.spec.match_any.len() == 1
+        && count_segment_char_classes(&contract.spec.match_any[0].segments) <= 1;
 
     let _ = write!(
         out,
         "\n/// Validated domain newtype for Nickel contract `{}` (`{}`).\n",
-        contract.binding_name, contract.spec.raw_pattern
+        contract.binding_name, contract.spec.display_pattern
     );
     out.push_str("#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]\n");
     let _ = writeln!(out, "pub struct {name}(String);\n");
     let _ = writeln!(out, "impl {name} {{");
     let _ = writeln!(out, "    pub const PATTERN: &'static str = {pattern_lit};");
 
-    for (seg_idx, segment) in contract.spec.segments.iter().enumerate() {
-        if let Some(class) = segment_char_class(segment) {
-            let fn_name = segment_byte_fn_name(&contract.spec, seg_idx);
-            out.push_str("\n    #[inline]\n");
-            let _ = writeln!(out, "    pub const fn {fn_name}(b: u8) -> bool {{");
-            let _ = writeln!(out, "        {}", render_rust_char_class_expr(class));
+    if contract.spec.match_any.len() == 1 {
+        render_rust_segment_byte_fns(
+            out,
+            &contract.spec.match_any[0].segments,
+            "",
+            single_alt_simple,
+        );
+    } else {
+        for (alt_idx, alt_spec) in contract.spec.match_any.iter().enumerate() {
+            let prefix = format!("alt_{alt_idx}");
+            render_rust_segment_byte_fns(out, &alt_spec.segments, &prefix, false);
+            let _ = writeln!(out, "\n    fn is_valid_alt_{alt_idx}(s: &str) -> bool {{");
+            out.push_str("        let rest = s.as_bytes();\n");
+            render_rust_segments_body(out, &alt_spec.segments, &prefix, false);
             out.push_str("    }\n");
         }
     }
 
     out.push_str("\n    pub fn is_valid(s: &str) -> bool {\n");
-    render_rust_is_valid_body(out, &contract.spec);
+    render_rust_is_valid_body(out, &contract.spec, single_alt_simple);
     out.push_str("    }\n\n");
 
     out.push_str("    pub fn new(s: impl Into<String>) -> Result<Self, DomainTypeError> {\n");
@@ -1328,6 +1756,17 @@ fn render_rust_newtype(out: &mut String, contract: &ResolvedContract, include_se
     out.push_str("            })\n");
     out.push_str("        }\n");
     out.push_str("    }\n\n");
+
+    if contract.spec.nullable {
+        out.push_str(
+            "    pub fn parse_optional(opt: Option<&str>) -> Result<Option<Self>, DomainTypeError> {\n",
+        );
+        out.push_str("        match opt {\n");
+        out.push_str("            None => Ok(None),\n");
+        out.push_str("            Some(value) => Self::new(value).map(Some),\n");
+        out.push_str("        }\n");
+        out.push_str("    }\n\n");
+    }
 
     out.push_str("    #[inline]\n");
     out.push_str("    pub fn as_str(&self) -> &str {\n");
@@ -1408,10 +1847,61 @@ fn render_rust_newtype(out: &mut String, contract: &ResolvedContract, include_se
     }
 }
 
-fn render_rust_is_valid_body(out: &mut String, spec: &AnchoredRegexSpec) {
-    out.push_str("        let rest = s.as_bytes();\n");
-    let last_idx = spec.segments.len().saturating_sub(1);
-    for (seg_idx, segment) in spec.segments.iter().enumerate() {
+fn render_rust_is_valid_body(
+    out: &mut String,
+    spec: &DomainPredicateSpec,
+    single_alt_simple: bool,
+) {
+    for guard in &spec.length_guards {
+        let reject_cond = match (guard.op, guard.value) {
+            (LengthOp::Gt, 0) => "s.is_empty()".to_string(),
+            (LengthOp::Gt, n) => format!("s.len() <= {n}"),
+            (LengthOp::Ge, n) => format!("s.len() < {n}"),
+            (LengthOp::Lt, n) => format!("s.len() >= {n}"),
+            (LengthOp::Le, n) => format!("s.len() > {n}"),
+            (LengthOp::Eq, n) => format!("s.len() != {n}"),
+        };
+        let _ = writeln!(out, "        if {reject_cond} {{");
+        out.push_str("            return false;\n");
+        out.push_str("        }\n");
+    }
+    for guard in &spec.negated_guards {
+        match guard {
+            NegatedPathGuard::NoLeadingSlash => {
+                out.push_str("        if s.as_bytes().starts_with(b\"/\") {\n");
+                out.push_str("            return false;\n");
+                out.push_str("        }\n");
+            }
+            NegatedPathGuard::NoParentDirSegment => {
+                out.push_str(
+                    "        if s.as_bytes().split(|&b| b == b'/').any(|part| part == b\"..\") {\n",
+                );
+                out.push_str("            return false;\n");
+                out.push_str("        }\n");
+            }
+        }
+    }
+    if spec.match_any.is_empty() {
+        out.push_str("        true\n");
+    } else if spec.match_any.len() == 1 {
+        out.push_str("        let rest = s.as_bytes();\n");
+        render_rust_segments_body(out, &spec.match_any[0].segments, "", single_alt_simple);
+    } else {
+        let calls: Vec<String> = (0..spec.match_any.len())
+            .map(|idx| format!("Self::is_valid_alt_{idx}(s)"))
+            .collect();
+        let _ = writeln!(out, "        {}", calls.join(" || "));
+    }
+}
+
+fn render_rust_segments_body(
+    out: &mut String,
+    segments: &[RegexSegment],
+    prefix: &str,
+    use_simple_name: bool,
+) {
+    let last_idx = segments.len().saturating_sub(1);
+    for (seg_idx, segment) in segments.iter().enumerate() {
         let is_last = seg_idx == last_idx;
         match segment {
             RegexSegment::Literal(lit) => {
@@ -1427,7 +1917,7 @@ fn render_rust_is_valid_body(out: &mut String, spec: &AnchoredRegexSpec) {
                 }
             }
             RegexSegment::CharClass { quantifier, .. } => {
-                let byte_fn = segment_byte_fn_name(spec, seg_idx);
+                let byte_fn = rust_byte_fn_name(prefix, seg_idx, use_simple_name);
                 if is_last {
                     let len_expr = render_rust_len_expr("rest.len()", quantifier);
                     if let Some(len_expr) = len_expr {
@@ -1472,7 +1962,7 @@ fn render_rust_is_valid_body(out: &mut String, spec: &AnchoredRegexSpec) {
                 min_groups,
                 ..
             } => {
-                let byte_fn = segment_byte_fn_name(spec, seg_idx);
+                let byte_fn = rust_byte_fn_name(prefix, seg_idx, use_simple_name);
                 let delim_lit = format_rust_byte_lit(*delimiter);
                 if !is_last {
                     let _ = writeln!(
@@ -1513,6 +2003,17 @@ fn render_rust_is_valid_body(out: &mut String, spec: &AnchoredRegexSpec) {
                     out.push_str("            return false;\n");
                     out.push_str("        }\n");
                 }
+            }
+            RegexSegment::OptionalGroup(inner) => {
+                out.push_str("        if rest.is_empty() {\n");
+                out.push_str("            return true;\n");
+                out.push_str("        }\n");
+                let sub_prefix = if prefix.is_empty() {
+                    format!("opt_{seg_idx}")
+                } else {
+                    format!("{prefix}_opt_{seg_idx}")
+                };
+                render_rust_segments_body(out, inner, &sub_prefix, false);
             }
         }
     }
@@ -1600,21 +2101,64 @@ fn render_typescript_module(contracts: &[ResolvedContract]) -> String {
     for contract in contracts {
         let name = &contract.type_name;
         let const_prefix = to_screaming_snake_case(name);
-        let pattern_lit = escape_rust_string(&contract.spec.raw_pattern);
-        let js_regex = escape_js_regex_literal(&contract.spec.raw_pattern);
+        let pattern_lit = escape_rust_string(&contract.spec.display_pattern);
 
         let _ = writeln!(out);
         let _ = writeln!(
             out,
             "export type {name} = string & {{ readonly __brand: \"{name}\" }};"
         );
+        if contract.spec.nullable {
+            let _ = writeln!(out, "export type {name}Option = {name} | null;");
+        }
         let _ = writeln!(
             out,
             "export const {const_prefix}_PATTERN = {pattern_lit} as const;"
         );
-        let _ = writeln!(out, "const {const_prefix}_RE = /{js_regex}/;");
+
+        let mut checks: Vec<String> = Vec::new();
+        for guard in &contract.spec.length_guards {
+            let op_js = match guard.op {
+                LengthOp::Gt => ">",
+                LengthOp::Ge => ">=",
+                LengthOp::Lt => "<",
+                LengthOp::Le => "<=",
+                LengthOp::Eq => "===",
+            };
+            checks.push(format!("s.length {op_js} {}", guard.value));
+        }
+        for guard in &contract.spec.negated_guards {
+            match guard {
+                NegatedPathGuard::NoLeadingSlash => {
+                    checks.push("!s.startsWith(\"/\")".to_string());
+                }
+                NegatedPathGuard::NoParentDirSegment => {
+                    checks.push("!s.split(\"/\").includes(\"..\")".to_string());
+                }
+            }
+        }
+        if contract.spec.match_any.len() == 1 {
+            let js_regex = escape_js_regex_literal(&contract.spec.match_any[0].raw_pattern);
+            let _ = writeln!(out, "const {const_prefix}_RE = /{js_regex}/;");
+            checks.push(format!("{const_prefix}_RE.test(s)"));
+        } else if contract.spec.match_any.len() > 1 {
+            let mut alt_tests = Vec::with_capacity(contract.spec.match_any.len());
+            for (alt_idx, alt_spec) in contract.spec.match_any.iter().enumerate() {
+                let js_regex = escape_js_regex_literal(&alt_spec.raw_pattern);
+                let _ = writeln!(out, "const {const_prefix}_ALT_{alt_idx}_RE = /{js_regex}/;");
+                alt_tests.push(format!("{const_prefix}_ALT_{alt_idx}_RE.test(s)"));
+            }
+            checks.push(format!("({})", alt_tests.join(" || ")));
+        }
+
+        let condition = if checks.is_empty() {
+            "true".to_string()
+        } else {
+            checks.join(" && ")
+        };
+
         let _ = writeln!(out, "export function is{name}(s: string): s is {name} {{");
-        let _ = writeln!(out, "  return {const_prefix}_RE.test(s);");
+        let _ = writeln!(out, "  return {condition};");
         out.push_str("}\n");
         let _ = writeln!(out, "export function parse{name}(s: string): {name} {{");
         let _ = writeln!(out, "  if (!is{name}(s)) {{");
@@ -1625,6 +2169,24 @@ fn render_typescript_module(contracts: &[ResolvedContract]) -> String {
         out.push_str("  }\n");
         out.push_str("  return s;\n");
         out.push_str("}\n");
+
+        if contract.spec.nullable {
+            let _ = writeln!(
+                out,
+                "export function is{name}Option(v: string | null): v is {name}Option {{"
+            );
+            let _ = writeln!(out, "  return v === null || is{name}(v);");
+            out.push_str("}\n");
+            let _ = writeln!(
+                out,
+                "export function parse{name}Option(v: string | null): {name}Option {{"
+            );
+            out.push_str("  if (v === null) {\n");
+            out.push_str("    return null;\n");
+            out.push_str("  }\n");
+            let _ = writeln!(out, "  return parse{name}(v);");
+            out.push_str("}\n");
+        }
     }
 
     out
@@ -1708,7 +2270,41 @@ fn render_lean_certificate(contracts: &[ResolvedContract]) -> String {
     out.push_str("  else\n");
     out.push_str("    let parts := splitOnByte delim seg\n");
     out.push_str("    decide (minGroups <= parts.length) &&\n");
-    out.push_str("      parts.all (fun part => lenOk part.length && part.all byteOk)\n");
+    out.push_str("      parts.all (fun part => lenOk part.length && part.all byteOk)\n\n");
+    out.push_str("def rustNoLeadingSlash (bytes : List UInt8) : Bool :=\n");
+    out.push_str("  !(match bytes with | b :: _ => b == (47 : UInt8) | [] => false)\n\n");
+    out.push_str("def nickelNoLeadingSlash (bytes : List UInt8) : Bool :=\n");
+    out.push_str("  (listStripPrefix [(47 : UInt8)] bytes).isNone\n\n");
+    out.push_str("theorem equiv_no_leading_slash (bytes : List UInt8) :\n");
+    out.push_str("    rustNoLeadingSlash bytes = nickelNoLeadingSlash bytes := by\n");
+    out.push_str("  cases bytes with\n");
+    out.push_str("  | nil => rfl\n");
+    out.push_str("  | cons b rest =>\n");
+    out.push_str("    unfold rustNoLeadingSlash nickelNoLeadingSlash listStripPrefix\n");
+    out.push_str("    by_cases h : b = (47 : UInt8)\n");
+    out.push_str("    · subst h; rfl\n");
+    out.push_str("    · simp [h]\n\n");
+    out.push_str("def rustNoParentDirSegment (bytes : List UInt8) : Bool :=\n");
+    out.push_str(
+        "  !(splitOnByte (47 : UInt8) bytes).any (fun part => part == [(46 : UInt8), (46 : UInt8)])\n\n",
+    );
+    out.push_str("def nickelNoParentDirSegment (bytes : List UInt8) : Bool :=\n");
+    out.push_str(
+        "  (splitOnByte (47 : UInt8) bytes).all (fun part => part != [(46 : UInt8), (46 : UInt8)])\n\n",
+    );
+    out.push_str("theorem list_not_any_eq_all_not {α : Type} (p : α → Bool) :\n");
+    out.push_str("    ∀ xs : List α, (!(xs.any p)) = xs.all (fun x => !(p x))\n");
+    out.push_str("  | [] => rfl\n");
+    out.push_str("  | x :: xs => by\n");
+    out.push_str(
+        "    simp only [List.any, List.all, Bool.not_or, list_not_any_eq_all_not p xs]\n\n",
+    );
+    out.push_str("theorem equiv_no_parent_dir_segment (bytes : List UInt8) :\n");
+    out.push_str("    rustNoParentDirSegment bytes = nickelNoParentDirSegment bytes := by\n");
+    out.push_str("  unfold rustNoParentDirSegment nickelNoParentDirSegment\n");
+    out.push_str(
+        "  simpa [bne] using list_not_any_eq_all_not (fun part => part == [(46 : UInt8), (46 : UInt8)]) (splitOnByte (47 : UInt8) bytes)\n",
+    );
 
     for contract in contracts {
         render_lean_contract_cert(&mut out, contract);
@@ -1718,33 +2314,44 @@ fn render_lean_certificate(contracts: &[ResolvedContract]) -> String {
     out
 }
 
-fn lean_seg_suffix(spec: &AnchoredRegexSpec, seg_idx: usize) -> String {
-    let class_count = spec
-        .segments
-        .iter()
-        .filter(|seg| segment_char_class(seg).is_some())
-        .count();
-    if class_count <= 1 {
+fn lean_seg_suffix(prefix: &str, seg_idx: usize, use_simple: bool) -> String {
+    if use_simple {
         String::new()
-    } else {
+    } else if prefix.is_empty() {
         format!("_seg{seg_idx}")
+    } else {
+        format!("_{prefix}_seg{seg_idx}")
     }
 }
 
-fn render_lean_contract_cert(out: &mut String, contract: &ResolvedContract) {
-    let name = &contract.type_name;
-    let _ = writeln!(
-        out,
-        "\n-- Contract `{}`: `{}`",
-        contract.binding_name, contract.spec.raw_pattern
-    );
-
-    let mut rewrite_hyps: Vec<(String, String, String, String)> = Vec::new();
-    for (seg_idx, segment) in contract.spec.segments.iter().enumerate() {
+fn render_lean_segment_lemmas(
+    out: &mut String,
+    name: &str,
+    segments: &[RegexSegment],
+    prefix: &str,
+    use_simple: bool,
+    rewrite_hyps: &mut Vec<(String, String, String, String)>,
+) {
+    let last_idx = segments.len().saturating_sub(1);
+    for (seg_idx, segment) in segments.iter().enumerate() {
+        if let RegexSegment::OptionalGroup(inner) = segment {
+            let sub_prefix = if prefix.is_empty() {
+                format!("opt{seg_idx}")
+            } else {
+                format!("{prefix}_opt{seg_idx}")
+            };
+            render_lean_segment_lemmas(out, name, inner, &sub_prefix, false, rewrite_hyps);
+            continue;
+        }
         let Some((class, quantifier)) = segment_class_and_quantifier(segment) else {
             continue;
         };
-        let suffix = lean_seg_suffix(&contract.spec, seg_idx);
+        let suffix = lean_seg_suffix(prefix, seg_idx, use_simple);
+        let hyp_tag = if prefix.is_empty() {
+            format!("{seg_idx}")
+        } else {
+            format!("{prefix}_{seg_idx}")
+        };
         let rust_byte = format!("rust_{name}{suffix}_byte");
         let nickel_byte = format!("nickel_{name}{suffix}_byte");
         let equiv_byte = format!("equiv_{name}{suffix}_byte");
@@ -1765,7 +2372,7 @@ fn render_lean_contract_cert(out: &mut String, contract: &ResolvedContract) {
         let _ = writeln!(out, "  unfold {rust_byte} {nickel_byte}");
         out.push_str("  solve | with_reducible rfl | grind | decide | omega | simp | bv_decide\n");
         rewrite_hyps.push((
-            format!("h_byte_{seg_idx}"),
+            format!("h_byte_{hyp_tag}"),
             rust_byte,
             nickel_byte,
             equiv_byte,
@@ -1785,7 +2392,7 @@ fn render_lean_contract_cert(out: &mut String, contract: &ResolvedContract) {
         out.push_str("  intro n\n");
         let _ = writeln!(out, "  unfold {rust_len} {nickel_len}");
         out.push_str("  solve | with_reducible rfl | grind | decide | omega | simp | bv_decide\n");
-        let is_last = seg_idx + 1 == contract.spec.segments.len();
+        let is_last = seg_idx == last_idx;
         let uses_len_fn = is_last
             || !matches!(
                 segment,
@@ -1795,12 +2402,187 @@ fn render_lean_contract_cert(out: &mut String, contract: &ResolvedContract) {
                 }
             );
         if uses_len_fn {
-            rewrite_hyps.push((format!("h_len_{seg_idx}"), rust_len, nickel_len, equiv_len));
+            rewrite_hyps.push((format!("h_len_{hyp_tag}"), rust_len, nickel_len, equiv_len));
+        }
+    }
+}
+
+fn render_lean_length_guards_expr(guards: &[LengthGuard]) -> String {
+    let clauses: Vec<String> = guards
+        .iter()
+        .map(|guard| match guard.op {
+            LengthOp::Gt => format!("decide ({} < n)", guard.value),
+            LengthOp::Ge => format!("decide ({} <= n)", guard.value),
+            LengthOp::Lt => format!("decide (n < {})", guard.value),
+            LengthOp::Le => format!("decide (n <= {})", guard.value),
+            LengthOp::Eq => format!("decide (n = {})", guard.value),
+        })
+        .collect();
+    clauses.join(" && ")
+}
+
+fn render_lean_contract_cert(out: &mut String, contract: &ResolvedContract) {
+    let name = &contract.type_name;
+    let spec = &contract.spec;
+    let _ = writeln!(
+        out,
+        "\n-- Contract `{}`: `{}`",
+        contract.binding_name, spec.display_pattern
+    );
+
+    let mut top_rewrites: Vec<String> = Vec::new();
+    let mut rust_clauses: Vec<String> = Vec::new();
+    let mut nickel_clauses: Vec<String> = Vec::new();
+
+    if !spec.length_guards.is_empty() {
+        let guard_expr = render_lean_length_guards_expr(&spec.length_guards);
+        let _ = writeln!(out, "def rust_{name}_guard_len_ok (n : Nat) : Bool :=");
+        let _ = writeln!(out, "  {guard_expr}\n");
+        let _ = writeln!(out, "def nickel_{name}_guard_len_ok (n : Nat) : Bool :=");
+        let _ = writeln!(out, "  {guard_expr}\n");
+        let _ = writeln!(out, "theorem equiv_{name}_guard_len :");
+        let _ = writeln!(
+            out,
+            "    ∀ n : Nat, rust_{name}_guard_len_ok n = nickel_{name}_guard_len_ok n := by"
+        );
+        out.push_str("  intro n\n");
+        out.push_str("  rfl\n");
+        rust_clauses.push(format!("rust_{name}_guard_len_ok bytes.length"));
+        nickel_clauses.push(format!("nickel_{name}_guard_len_ok bytes.length"));
+        top_rewrites.push(format!("equiv_{name}_guard_len"));
+    }
+
+    for guard in &spec.negated_guards {
+        match guard {
+            NegatedPathGuard::NoLeadingSlash => {
+                rust_clauses.push("rustNoLeadingSlash bytes".to_string());
+                nickel_clauses.push("nickelNoLeadingSlash bytes".to_string());
+                top_rewrites.push("equiv_no_leading_slash".to_string());
+            }
+            NegatedPathGuard::NoParentDirSegment => {
+                rust_clauses.push("rustNoParentDirSegment bytes".to_string());
+                nickel_clauses.push("nickelNoParentDirSegment bytes".to_string());
+                top_rewrites.push("equiv_no_parent_dir_segment".to_string());
+            }
         }
     }
 
-    let rust_val_expr = render_lean_segments_expr(&contract.spec, name, "rust", 0, "bytes");
-    let nickel_val_expr = render_lean_segments_expr(&contract.spec, name, "nickel", 0, "bytes");
+    let mut inline_funext_hyps: Vec<(String, String, String, String)> = Vec::new();
+    if spec.match_any.len() == 1 {
+        let regex_spec = &spec.match_any[0];
+        let use_simple = count_segment_char_classes(&regex_spec.segments) <= 1;
+        render_lean_segment_lemmas(
+            out,
+            name,
+            &regex_spec.segments,
+            "",
+            use_simple,
+            &mut inline_funext_hyps,
+        );
+        let rust_ctx = LeanSegmentsRenderCtx {
+            name,
+            side: "rust",
+            prefix: "",
+            use_simple,
+            var_prefix: "s",
+        };
+        let nickel_ctx = LeanSegmentsRenderCtx {
+            name,
+            side: "nickel",
+            prefix: "",
+            use_simple,
+            var_prefix: "s",
+        };
+        let rust_expr = render_lean_segments_expr(&regex_spec.segments, &rust_ctx, 0, "bytes");
+        let nickel_expr = render_lean_segments_expr(&regex_spec.segments, &nickel_ctx, 0, "bytes");
+        rust_clauses.push(rust_expr);
+        nickel_clauses.push(nickel_expr);
+    } else if spec.match_any.len() > 1 {
+        let mut rust_alts = Vec::with_capacity(spec.match_any.len());
+        let mut nickel_alts = Vec::with_capacity(spec.match_any.len());
+        for (alt_idx, alt_spec) in spec.match_any.iter().enumerate() {
+            let prefix = format!("alt{alt_idx}");
+            let var_prefix = format!("a{alt_idx}_s");
+            let mut alt_hyps: Vec<(String, String, String, String)> = Vec::new();
+            render_lean_segment_lemmas(
+                out,
+                name,
+                &alt_spec.segments,
+                &prefix,
+                false,
+                &mut alt_hyps,
+            );
+            let rust_ctx = LeanSegmentsRenderCtx {
+                name,
+                side: "rust",
+                prefix: &prefix,
+                use_simple: false,
+                var_prefix: &var_prefix,
+            };
+            let nickel_ctx = LeanSegmentsRenderCtx {
+                name,
+                side: "nickel",
+                prefix: &prefix,
+                use_simple: false,
+                var_prefix: &var_prefix,
+            };
+            let rust_alt_expr =
+                render_lean_segments_expr(&alt_spec.segments, &rust_ctx, 0, "bytes");
+            let nickel_alt_expr =
+                render_lean_segments_expr(&alt_spec.segments, &nickel_ctx, 0, "bytes");
+            let _ = writeln!(
+                out,
+                "\ndef rust_{name}_alt{alt_idx}_valid (bytes : List UInt8) : Bool :="
+            );
+            let _ = writeln!(out, "  {rust_alt_expr}\n");
+            let _ = writeln!(
+                out,
+                "def nickel_{name}_alt{alt_idx}_valid (bytes : List UInt8) : Bool :="
+            );
+            let _ = writeln!(out, "  {nickel_alt_expr}\n");
+            let _ = writeln!(
+                out,
+                "theorem equiv_{name}_alt{alt_idx}_valid (bytes : List UInt8) :"
+            );
+            let _ = writeln!(
+                out,
+                "    rust_{name}_alt{alt_idx}_valid bytes = nickel_{name}_alt{alt_idx}_valid bytes := by"
+            );
+            let _ = writeln!(
+                out,
+                "  unfold rust_{name}_alt{alt_idx}_valid nickel_{name}_alt{alt_idx}_valid"
+            );
+            if alt_hyps.is_empty() {
+                out.push_str("  rfl\n");
+            } else {
+                let mut hyp_names = Vec::with_capacity(alt_hyps.len());
+                for (hyp_name, lhs, rhs, equiv_thm) in &alt_hyps {
+                    let _ = writeln!(
+                        out,
+                        "  have {hyp_name} : {lhs} = {rhs} := funext {equiv_thm}"
+                    );
+                    hyp_names.push(hyp_name.as_str());
+                }
+                let _ = writeln!(out, "  rw [{}]", hyp_names.join(", "));
+            }
+            rust_alts.push(format!("rust_{name}_alt{alt_idx}_valid bytes"));
+            nickel_alts.push(format!("nickel_{name}_alt{alt_idx}_valid bytes"));
+            top_rewrites.push(format!("equiv_{name}_alt{alt_idx}_valid"));
+        }
+        rust_clauses.push(format!("({})", rust_alts.join(" || ")));
+        nickel_clauses.push(format!("({})", nickel_alts.join(" || ")));
+    }
+
+    let rust_val_expr = if rust_clauses.is_empty() {
+        "true".to_string()
+    } else {
+        rust_clauses.join(" && ")
+    };
+    let nickel_val_expr = if nickel_clauses.is_empty() {
+        "true".to_string()
+    } else {
+        nickel_clauses.join(" && ")
+    };
 
     let _ = writeln!(
         out,
@@ -1818,41 +2600,78 @@ fn render_lean_contract_cert(out: &mut String, contract: &ResolvedContract) {
         "    rust_{name}_valid bytes = nickel_{name}_valid bytes := by"
     );
     let _ = writeln!(out, "  unfold rust_{name}_valid nickel_{name}_valid");
-    if rewrite_hyps.is_empty() {
+    if inline_funext_hyps.is_empty() && top_rewrites.is_empty() {
         out.push_str("  rfl\n");
     } else {
-        let mut hyp_names = Vec::with_capacity(rewrite_hyps.len());
-        for (hyp_name, lhs, rhs, equiv_thm) in &rewrite_hyps {
+        let mut all_rewrites: Vec<String> =
+            Vec::with_capacity(inline_funext_hyps.len() + top_rewrites.len());
+        for (hyp_name, lhs, rhs, equiv_thm) in &inline_funext_hyps {
             let _ = writeln!(
                 out,
                 "  have {hyp_name} : {lhs} = {rhs} := funext {equiv_thm}"
             );
-            hyp_names.push(hyp_name.as_str());
+            all_rewrites.push(hyp_name.clone());
         }
-        let _ = writeln!(out, "  rw [{}]", hyp_names.join(", "));
+        all_rewrites.extend(top_rewrites);
+        let _ = writeln!(out, "  rw [{}]", all_rewrites.join(", "));
+    }
+
+    if spec.nullable {
+        let _ = writeln!(
+            out,
+            "\ndef rust_{name}_opt_valid (opt : Option (List UInt8)) : Bool :="
+        );
+        out.push_str("  match opt with\n");
+        out.push_str("  | none => true\n");
+        let _ = writeln!(out, "  | some bytes => rust_{name}_valid bytes\n");
+        let _ = writeln!(
+            out,
+            "def nickel_{name}_opt_valid (opt : Option (List UInt8)) : Bool :="
+        );
+        out.push_str("  match opt with\n");
+        out.push_str("  | none => true\n");
+        let _ = writeln!(out, "  | some bytes => nickel_{name}_valid bytes\n");
+        let _ = writeln!(
+            out,
+            "theorem equiv_{name}_opt_valid (opt : Option (List UInt8)) :"
+        );
+        let _ = writeln!(
+            out,
+            "    rust_{name}_opt_valid opt = nickel_{name}_opt_valid opt := by"
+        );
+        out.push_str("  cases opt with\n");
+        out.push_str("  | none => rfl\n");
+        let _ = writeln!(out, "  | some bytes => exact equiv_{name}_valid bytes");
     }
 }
 
+struct LeanSegmentsRenderCtx<'a> {
+    name: &'a str,
+    side: &'a str,
+    prefix: &'a str,
+    use_simple: bool,
+    var_prefix: &'a str,
+}
+
 fn render_lean_segments_expr(
-    spec: &AnchoredRegexSpec,
-    name: &str,
-    side: &str,
+    segments: &[RegexSegment],
+    ctx: &LeanSegmentsRenderCtx<'_>,
     seg_idx: usize,
     cur_var: &str,
 ) -> String {
-    let Some(segment) = spec.segments.get(seg_idx) else {
+    let Some(segment) = segments.get(seg_idx) else {
         return format!("{cur_var}.isEmpty");
     };
-    let is_last = seg_idx + 1 == spec.segments.len();
-    let next_var = format!("s{}", seg_idx + 1);
-    let suffix = lean_seg_suffix(spec, seg_idx);
-    let byte_fn = format!("{side}_{name}{suffix}_byte");
-    let len_fn = format!("{side}_{name}{suffix}_len_ok");
+    let is_last = seg_idx + 1 == segments.len();
+    let next_var = format!("{}{}", ctx.var_prefix, seg_idx + 1);
+    let suffix = lean_seg_suffix(ctx.prefix, seg_idx, ctx.use_simple);
+    let byte_fn = format!("{}_{}{suffix}_byte", ctx.side, ctx.name);
+    let len_fn = format!("{}_{}{suffix}_len_ok", ctx.side, ctx.name);
 
     match segment {
         RegexSegment::Literal(lit) => {
             let pfx_bytes = format_lean_byte_list(lit.as_bytes());
-            let cont = render_lean_segments_expr(spec, name, side, seg_idx + 1, &next_var);
+            let cont = render_lean_segments_expr(segments, ctx, seg_idx + 1, &next_var);
             format!(
                 "(match listStripPrefix {pfx_bytes} {cur_var} with | none => false | some {next_var} => {cont})"
             )
@@ -1861,13 +2680,13 @@ fn render_lean_segments_expr(
             if is_last {
                 format!("({len_fn} {cur_var}.length && {cur_var}.all {byte_fn})")
             } else if let Quantifier::Exact(len) = quantifier {
-                let cont = render_lean_segments_expr(spec, name, side, seg_idx + 1, &next_var);
+                let cont = render_lean_segments_expr(segments, ctx, seg_idx + 1, &next_var);
                 format!(
                     "(if decide ({len} <= {cur_var}.length) && ({cur_var}.take {len}).all {byte_fn} then let {next_var} := {cur_var}.drop {len}; {cont} else false)"
                 )
             } else {
-                let len_var = format!("k{seg_idx}");
-                let cont = render_lean_segments_expr(spec, name, side, seg_idx + 1, &next_var);
+                let len_var = format!("{}_k{seg_idx}", ctx.var_prefix);
+                let cont = render_lean_segments_expr(segments, ctx, seg_idx + 1, &next_var);
                 format!(
                     "(let {len_var} := takeWhileLen {byte_fn} {cur_var}; if {len_fn} {len_var} then let {next_var} := {cur_var}.drop {len_var}; {cont} else false)"
                 )
@@ -1883,12 +2702,29 @@ fn render_lean_segments_expr(
                     "(matchDelimited ({delimiter} : UInt8) {byte_fn} {len_fn} {min_groups} {cur_var})"
                 )
             } else {
-                let len_var = format!("k{seg_idx}");
-                let cont = render_lean_segments_expr(spec, name, side, seg_idx + 1, &next_var);
+                let len_var = format!("{}_k{seg_idx}", ctx.var_prefix);
+                let cont = render_lean_segments_expr(segments, ctx, seg_idx + 1, &next_var);
                 format!(
                     "(let {len_var} := takeWhileLen (fun b => b == ({delimiter} : UInt8) || {byte_fn} b) {cur_var}; if matchDelimited ({delimiter} : UInt8) {byte_fn} {len_fn} {min_groups} ({cur_var}.take {len_var}) then let {next_var} := {cur_var}.drop {len_var}; {cont} else false)"
                 )
             }
+        }
+        RegexSegment::OptionalGroup(inner) => {
+            let sub_prefix = if ctx.prefix.is_empty() {
+                format!("opt{seg_idx}")
+            } else {
+                format!("{}_opt{seg_idx}", ctx.prefix)
+            };
+            let sub_var_prefix = format!("{}_opt{seg_idx}_", ctx.var_prefix);
+            let sub_ctx = LeanSegmentsRenderCtx {
+                name: ctx.name,
+                side: ctx.side,
+                prefix: &sub_prefix,
+                use_simple: false,
+                var_prefix: &sub_var_prefix,
+            };
+            let inner_expr = render_lean_segments_expr(inner, &sub_ctx, 0, cur_var);
+            format!("(if {cur_var}.isEmpty then true else {inner_expr})")
         }
     }
 }
@@ -1947,7 +2783,7 @@ fn format_lean_byte_list(bytes: &[u8]) -> String {
 
 const fn segment_char_class(segment: &RegexSegment) -> Option<&CharClass> {
     match segment {
-        RegexSegment::Literal(_) => None,
+        RegexSegment::Literal(_) | RegexSegment::OptionalGroup(_) => None,
         RegexSegment::CharClass { class, .. } | RegexSegment::DelimitedRepeat { class, .. } => {
             Some(class)
         }
@@ -1956,7 +2792,7 @@ const fn segment_char_class(segment: &RegexSegment) -> Option<&CharClass> {
 
 const fn segment_class_and_quantifier(segment: &RegexSegment) -> Option<(&CharClass, &Quantifier)> {
     match segment {
-        RegexSegment::Literal(_) => None,
+        RegexSegment::Literal(_) | RegexSegment::OptionalGroup(_) => None,
         RegexSegment::CharClass { class, quantifier } => Some((class, quantifier)),
         RegexSegment::DelimitedRepeat {
             class,
@@ -2327,6 +3163,231 @@ mod tests {
             assert!(
                 generate_domain_types_with_options(&manifest, &bad_opts).is_err(),
                 "expected invalid crate name `{bad_name}` to fail closed"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parses_and_evaluates_optional_groups_and_rejects_invalid_ones() -> Result<(), String> {
+        let cairn_path =
+            parse_anchored_ascii_regex("CairnPath", r"^\.cairn(/[A-Za-z0-9][A-Za-z0-9._/-]*)?$")
+                .map_err(|diag| diag.message)?;
+        assert!(cairn_path.matches(".cairn"));
+        assert!(cairn_path.matches(".cairn/a"));
+        assert!(cairn_path.matches(".cairn/changes/w44/proposal.md"));
+        assert!(!cairn_path.matches(""));
+        assert!(!cairn_path.matches(".cairn/"));
+        assert!(!cairn_path.matches(".cairn/.hidden"));
+        assert!(!cairn_path.matches(".cairn-other"));
+        assert!(!cairn_path.matches("cairn/a"));
+
+        let opt_ext = parse_anchored_ascii_regex("OptExt", r"^[a-z]+(\.[a-z]+)?$")
+            .map_err(|diag| diag.message)?;
+        assert!(opt_ext.matches("foo"));
+        assert!(opt_ext.matches("foo.bar"));
+        assert!(!opt_ext.matches("foo."));
+        assert!(!opt_ext.matches("foo.bar.baz"));
+        assert!(!opt_ext.matches(".bar"));
+
+        for bad in [
+            r"^a(b)?c$",
+            r"^[a-z]+([a-z]+)?$",
+            r"^\.cairn((/[a-z]+)?)?$",
+            r"^\.cairn()?",
+            r"^\.cairn(/[a-z]+)??$",
+        ] {
+            assert!(
+                parse_anchored_ascii_regex("BadOpt", bad).is_err(),
+                "expected invalid optional group `{bad}` to fail closed"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn generates_all_five_fleet_predicate_idioms_and_fails_closed_on_unsupported()
+    -> Result<(), String> {
+        let source_envelope =
+            VeinSourceEnvelope::from_bytes("fleet.ncl", VEIN_NICKEL_LANGUAGE, b"{}\n")
+                .map_err(|error| error.to_string())?;
+        let make_binding = |name: &str, json: serde_json::Value| -> NickelContractBinding {
+            let value_json = json.to_string();
+            NickelContractBinding {
+                name: name.to_string(),
+                value_identity: compute_identity(
+                    IdentityDomain::CanonicalValue,
+                    value_json.as_bytes(),
+                ),
+                value_json,
+                regex_patterns: Vec::new(),
+            }
+        };
+        let manifest = NickelContractsManifest {
+            schema_version: VEIN_NICKEL_CONTRACTS_SCHEMA_VERSION.to_string(),
+            canonical_codec: PRESERVES_CANONICAL_CODEC.to_string(),
+            evaluator_id: "nickel-reference-cli:1.11.0".to_string(),
+            passed: true,
+            manifest_identity: compute_identity(IdentityDomain::Receipt, b"fleet-5-idioms"),
+            preserves_bytes: Vec::new(),
+            files: vec![EvaluatedNickelContractFile {
+                source_envelope: source_envelope.clone(),
+                value_identity: Some(compute_identity(IdentityDomain::CanonicalValue, b"{}")),
+                evaluated_value: Some(serde_json::json!({})),
+                bindings: vec![
+                    make_binding(
+                        "OptionalBlake3Hex",
+                        serde_json::json!({
+                            "__kamacite_predicate": "v1",
+                            "nullable": true,
+                            "length_guards": [],
+                            "match_any": ["^[0-9a-f]{64}$"],
+                            "not_match": []
+                        }),
+                    ),
+                    make_binding(
+                        "SafePolicyPath",
+                        serde_json::json!({
+                            "__kamacite_predicate": "v1",
+                            "nullable": false,
+                            "length_guards": [
+                                { "op": "gt", "value": 0 },
+                                { "op": "le", "value": 256 }
+                            ],
+                            "match_any": ["^[.A-Za-z0-9][A-Za-z0-9._/-]*$"],
+                            "not_match": []
+                        }),
+                    ),
+                    make_binding(
+                        "SafeRelativePath",
+                        serde_json::json!({
+                            "__kamacite_predicate": "v1",
+                            "nullable": false,
+                            "length_guards": [{ "op": "gt", "value": 0 }],
+                            "match_any": [
+                                "^[A-Za-z0-9][A-Za-z0-9._/-]*$",
+                                "^\\.cairn(/[A-Za-z0-9][A-Za-z0-9._/-]*)?$"
+                            ],
+                            "not_match": []
+                        }),
+                    ),
+                    make_binding(
+                        "RootRelativePath",
+                        serde_json::json!({
+                            "__kamacite_predicate": "v1",
+                            "nullable": false,
+                            "length_guards": [{ "op": "gt", "value": 0 }],
+                            "match_any": [],
+                            "not_match": ["^/", "(^|/)\\.\\.(/|$)"]
+                        }),
+                    ),
+                ],
+                error: None,
+            }],
+            non_claims: vec!["test".to_string()],
+        };
+
+        let output = generate_domain_types(&manifest).map_err(|diags| format!("{diags:?}"))?;
+        assert!(
+            output
+                .rust_source
+                .contains("pub fn parse_optional(opt: Option<&str>)")
+        );
+        assert!(output.rust_source.contains("if s.is_empty()"));
+        assert!(output.rust_source.contains("if s.len() > 256"));
+        assert!(
+            output
+                .rust_source
+                .contains("Self::is_valid_alt_0(s) || Self::is_valid_alt_1(s)")
+        );
+        assert!(
+            output
+                .rust_source
+                .contains("s.as_bytes().starts_with(b\"/\")")
+        );
+        assert!(output.rust_source.contains("any(|part| part == b\"..\")"));
+
+        assert!(
+            output
+                .ts_source
+                .contains("export type OptionalBlake3HexOption = OptionalBlake3Hex | null;")
+        );
+        assert!(
+            output
+                .ts_source
+                .contains("export function isOptionalBlake3HexOption(")
+        );
+        assert!(output.ts_source.contains("s.length > 0 && s.length <= 256"));
+        assert!(
+            output
+                .ts_source
+                .contains("!s.startsWith(\"/\") && !s.split(\"/\").includes(\"..\")")
+        );
+
+        assert!(
+            output
+                .lean_source
+                .contains("theorem equiv_OptionalBlake3Hex_opt_valid")
+        );
+        assert!(
+            output
+                .lean_source
+                .contains("theorem equiv_SafePolicyPath_guard_len")
+        );
+        assert!(
+            output
+                .lean_source
+                .contains("theorem equiv_SafeRelativePath_alt0_valid")
+        );
+        assert!(
+            output
+                .lean_source
+                .contains("theorem equiv_SafeRelativePath_alt1_valid")
+        );
+        assert!(
+            output
+                .lean_source
+                .contains("theorem equiv_RootRelativePath_valid")
+        );
+        let audit = audit_lean_proof_source(&output.lean_source);
+        assert_eq!(audit.sorry_count, 0);
+        assert_eq!(audit.custom_axiom_count, 0);
+
+        // Fail closed on unknown negated regex guard and unsupported clauses.
+        for bad_payload in [
+            serde_json::json!({
+                "__kamacite_predicate": "v1",
+                "nullable": false,
+                "length_guards": [],
+                "match_any": [],
+                "not_match": ["^foo$"]
+            }),
+            serde_json::json!({
+                "__kamacite_predicate": "v1",
+                "unsupported": true,
+                "detail": "value != \"admin\""
+            }),
+            serde_json::json!({
+                "__kamacite_predicate": "v1",
+                "nullable": false,
+                "length_guards": [{ "op": "neq", "value": 3 }],
+                "match_any": ["^[a-z]+$"],
+                "not_match": []
+            }),
+        ] {
+            let bad_manifest = NickelContractsManifest {
+                files: vec![EvaluatedNickelContractFile {
+                    source_envelope: source_envelope.clone(),
+                    value_identity: Some(compute_identity(IdentityDomain::CanonicalValue, b"{}")),
+                    evaluated_value: Some(serde_json::json!({})),
+                    bindings: vec![make_binding("BadContract", bad_payload)],
+                    error: None,
+                }],
+                ..manifest.clone()
+            };
+            assert!(
+                generate_domain_types(&bad_manifest).is_err(),
+                "expected unsupported structured predicate to fail closed"
             );
         }
         Ok(())

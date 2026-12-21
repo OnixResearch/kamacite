@@ -1472,3 +1472,355 @@ fn generate_domain_types_emit_crate_multi_segment_compiles_and_verifies_in_lean(
 
     Ok(())
 }
+
+#[test]
+fn generate_domain_types_live_against_real_lifecycle_store_contracts_ncl()
+-> Result<(), Box<dyn std::error::Error>> {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("expected workspace root")?
+        .to_path_buf();
+    let real_contracts = repo_root.join("cairn-policy/lifecycle-store-contracts.ncl");
+    assert!(
+        real_contracts.is_file(),
+        "expected real contract file at {}",
+        real_contracts.display()
+    );
+
+    let directory = TestDirectory::create("domain-types-real-lifecycle")?;
+    let crate_dir_a = directory.path.join("crate-a");
+    let crate_dir_b = directory.path.join("crate-b");
+    let receipt_a = directory.path.join("receipt-a.json");
+    let receipt_b = directory.path.join("receipt-b.json");
+    let preserves_a = directory.path.join("receipt-a.preserves");
+    let preserves_b = directory.path.join("receipt-b.preserves");
+
+    for (out_dir, receipt_out, preserves_out) in [
+        (&crate_dir_a, &receipt_a, &preserves_a),
+        (&crate_dir_b, &receipt_b, &preserves_b),
+    ] {
+        let output = run(
+            &repo_root,
+            &[
+                "generate-domain-types",
+                "--file",
+                "cairn-policy/lifecycle-store-contracts.ncl",
+                "--out-dir",
+                &out_dir.to_string_lossy(),
+                "--emit-crate",
+                "lifecycle-store-types",
+                "--receipt-out",
+                &receipt_out.to_string_lossy(),
+                "--preserves-out",
+                &preserves_out.to_string_lossy(),
+            ],
+        )?;
+        assert!(output.status.success(), "{}", output_text(&output));
+    }
+
+    // Deterministic re-run is bit-for-bit identical.
+    let lib_a = fs::read(crate_dir_a.join(DOMAIN_TYPES_CRATE_LIB_FILE))?;
+    assert_eq!(
+        lib_a,
+        fs::read(crate_dir_b.join(DOMAIN_TYPES_CRATE_LIB_FILE))?
+    );
+    let ts_a = fs::read(crate_dir_a.join(DOMAIN_TYPES_CRATE_TS_FILE))?;
+    assert_eq!(
+        ts_a,
+        fs::read(crate_dir_b.join(DOMAIN_TYPES_CRATE_TS_FILE))?
+    );
+    let lean_a = fs::read(crate_dir_a.join(DOMAIN_TYPES_CRATE_LEAN_FILE))?;
+    assert_eq!(
+        lean_a,
+        fs::read(crate_dir_b.join(DOMAIN_TYPES_CRATE_LEAN_FILE))?
+    );
+    assert_eq!(fs::read(&receipt_a)?, fs::read(&receipt_b)?);
+    assert_eq!(fs::read(&preserves_a)?, fs::read(&preserves_b)?);
+
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(&receipt_a)?)?;
+    assert_eq!(report["passed"], true);
+    let contracts = report["receipt"]["contracts"]
+        .as_array()
+        .ok_or("expected contracts array")?;
+    let generated_names: Vec<&str> = contracts
+        .iter()
+        .filter_map(|item| item["type_name"].as_str())
+        .collect();
+    assert_eq!(
+        generated_names,
+        vec![
+            "Blake3Hex",
+            "IssueCode",
+            "OptionalBlake3Hex",
+            "OptionalStoreId",
+            "RemoteHint",
+            "SafeArgument",
+            "SafeExecutable",
+            "SafePolicyPath",
+            "StoreId",
+        ]
+    );
+
+    let lib_text = String::from_utf8(lib_a)?;
+    assert!(lib_text.contains("pub struct OptionalBlake3Hex(String);"));
+    assert!(lib_text.contains("pub fn parse_optional(opt: Option<&str>)"));
+    assert!(lib_text.contains("pub struct RemoteHint(String);"));
+    assert!(lib_text.contains("pub struct SafePolicyPath(String);"));
+    assert!(lib_text.contains("pub struct IssueCode(String);"));
+
+    let ts_text = String::from_utf8(ts_a)?;
+    assert!(ts_text.contains("export type OptionalBlake3HexOption = OptionalBlake3Hex | null;"));
+    assert!(ts_text.contains("export function isRemoteHintOption("));
+
+    // Compile generated src/lib.rs with real rustc --edition 2024 --crate-type lib --emit=metadata -D warnings.
+    let lib_path = crate_dir_a.join(DOMAIN_TYPES_CRATE_LIB_FILE);
+    let rmeta_path = directory.path.join("liblifecycle_store_types.rmeta");
+    let rustc_out = Command::new("rustc")
+        .env("RUSTC_WRAPPER", "")
+        .args([
+            "--edition",
+            "2024",
+            "--crate-type",
+            "lib",
+            "--emit=metadata",
+            "-D",
+            "warnings",
+            "-o",
+        ])
+        .arg(&rmeta_path)
+        .arg(&lib_path)
+        .output()?;
+    assert!(
+        rustc_out.status.success(),
+        "real rustc failed on generated lifecycle-store-contracts src/lib.rs:\n{}",
+        output_text(&rustc_out)
+    );
+    assert!(rmeta_path.is_file());
+
+    // Audit & type-check generated lean/DomainTypesEquiv.lean with real lean (0 sorry, 0 custom axiom).
+    let lean_text = String::from_utf8(lean_a)?;
+    let lean_audit = audit_lean_proof_source(&lean_text);
+    assert_eq!(lean_audit.sorry_count, 0);
+    assert_eq!(lean_audit.custom_axiom_count, 0);
+    assert!(lean_text.contains("theorem equiv_OptionalBlake3Hex_opt_valid"));
+    assert!(lean_text.contains("theorem equiv_OptionalStoreId_opt_valid"));
+    assert!(lean_text.contains("theorem equiv_RemoteHint_opt_valid"));
+    assert!(lean_text.contains("theorem equiv_SafePolicyPath_guard_len"));
+    if let Some(lean_bin) = resolve_lean_binary() {
+        let lean_path = crate_dir_a.join(DOMAIN_TYPES_CRATE_LEAN_FILE);
+        let lean_out = Command::new(&lean_bin).arg(&lean_path).output()?;
+        assert!(
+            lean_out.status.success(),
+            "real lean ({}) failed on generated lifecycle-store DomainTypesEquiv.lean:\n{}",
+            lean_bin.display(),
+            output_text(&lean_out)
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn generate_domain_types_all_five_fleet_predicates_compile_prove_and_execute()
+-> Result<(), Box<dyn std::error::Error>> {
+    const FLEET_IDIOMS_NCL: &str = r#"
+let OptionalBlake3Hex = std.contract.from_predicate (fun value =>
+  value == null || (std.is_string value && std.string.is_match "^[0-9a-f]{64}$" value)
+) in
+let BoundedCode = std.contract.from_predicate (fun value =>
+  std.is_string value
+  && std.string.length value >= 2
+  && std.string.length value <= 8
+  && std.string.is_match "^[a-z0-9-]+$" value
+) in
+let ExactSixCode = std.contract.from_predicate (fun value =>
+  std.is_string value
+  && std.string.length value == 6
+  && std.string.is_match "^[a-z0-9]+$" value
+) in
+let SafeRelativePath = std.contract.from_predicate (fun value =>
+  std.is_string value
+  && std.string.length value > 0
+  && (
+    std.string.is_match "^[A-Za-z0-9][A-Za-z0-9._/-]*$" value
+    || std.string.is_match "^\\.cairn(/[A-Za-z0-9][A-Za-z0-9._/-]*)?$" value
+  )
+) in
+let RootRelativePath = std.contract.from_predicate (fun value =>
+  std.is_string value
+  && std.string.length value > 0
+  && !(std.string.is_match "^/" value)
+  && !(std.string.is_match "(^|/)\\.\\.(/|$)" value)
+) in
+{
+  Schema = {
+    digest | OptionalBlake3Hex,
+    code | BoundedCode,
+    exact | ExactSixCode,
+    rel | SafeRelativePath,
+    root_rel | RootRelativePath,
+  },
+}
+"#;
+
+    let directory = TestDirectory::create("domain-types-five-idioms")?;
+    directory.write("idioms.ncl", FLEET_IDIOMS_NCL.as_bytes())?;
+    let crate_dir = directory.path.join("crate");
+    let receipt_path = directory.path.join("receipt.json");
+
+    let output = run(
+        &directory.path,
+        &[
+            "generate-domain-types",
+            "--file",
+            "idioms.ncl",
+            "--out-dir",
+            &crate_dir.to_string_lossy(),
+            "--emit-crate",
+            "fleet-predicate-types",
+            "--receipt-out",
+            &receipt_path.to_string_lossy(),
+        ],
+    )?;
+    assert!(output.status.success(), "{}", output_text(&output));
+
+    // Compile generated src/lib.rs to an rlib with -D warnings.
+    let lib_path = crate_dir.join(DOMAIN_TYPES_CRATE_LIB_FILE);
+    let rlib_path = directory.path.join("libfleet_predicate_types.rlib");
+    let rustc_lib = Command::new("rustc")
+        .env("RUSTC_WRAPPER", "")
+        .args([
+            "--edition",
+            "2024",
+            "--crate-type",
+            "rlib",
+            "--crate-name",
+            "fleet_predicate_types",
+            "-D",
+            "warnings",
+            "-o",
+        ])
+        .arg(&rlib_path)
+        .arg(&lib_path)
+        .output()?;
+    assert!(
+        rustc_lib.status.success(),
+        "real rustc failed on 5-idiom src/lib.rs:\n{}",
+        output_text(&rustc_lib)
+    );
+
+    // Compile & execute a runtime verification harness against the generated crate.
+    const HARNESS_RS: &str = r#"
+use fleet_predicate_types::{
+    BoundedCode, ExactSixCode, OptionalBlake3Hex, RootRelativePath, SafeRelativePath,
+};
+
+fn main() {
+    let valid_hex = "a".repeat(64);
+    assert!(OptionalBlake3Hex::parse_optional(None).unwrap().is_none());
+    assert_eq!(
+        OptionalBlake3Hex::parse_optional(Some(&valid_hex)).unwrap().unwrap().as_str(),
+        valid_hex
+    );
+    assert!(OptionalBlake3Hex::parse_optional(Some("bad")).is_err());
+
+    assert!(BoundedCode::new("ab").is_ok());
+    assert!(BoundedCode::new("abcdefgh").is_ok());
+    assert!(BoundedCode::new("a").is_err());
+    assert!(BoundedCode::new("abcdefghi").is_err());
+
+    assert!(ExactSixCode::new("abc123").is_ok());
+    assert!(ExactSixCode::new("abc12").is_err());
+    assert!(ExactSixCode::new("abc1234").is_err());
+
+    assert!(SafeRelativePath::new("src/main.rs").is_ok());
+    assert!(SafeRelativePath::new(".cairn").is_ok());
+    assert!(SafeRelativePath::new(".cairn/changes/w44/proposal.md").is_ok());
+    assert!(SafeRelativePath::new(".cairn/").is_err());
+    assert!(SafeRelativePath::new(".cairn/.hidden").is_err());
+    assert!(SafeRelativePath::new("/abs/path").is_err());
+    assert!(SafeRelativePath::new("").is_err());
+
+    assert!(RootRelativePath::new("audits/ast-grep/rules.yaml").is_ok());
+    assert!(RootRelativePath::new("a/..b/c").is_ok());
+    assert!(RootRelativePath::new("").is_err());
+    assert!(RootRelativePath::new("/etc/passwd").is_err());
+    assert!(RootRelativePath::new("..").is_err());
+    assert!(RootRelativePath::new("../escape").is_err());
+    assert!(RootRelativePath::new("a/../b").is_err());
+    assert!(RootRelativePath::new("a/..").is_err());
+}
+"#;
+    let harness_path = directory.path.join("harness.rs");
+    fs::write(&harness_path, HARNESS_RS)?;
+    let harness_bin = directory.path.join("harness");
+    let rustc_bin = Command::new("rustc")
+        .env("RUSTC_WRAPPER", "")
+        .args(["--edition", "2024", "--extern"])
+        .arg(format!("fleet_predicate_types={}", rlib_path.display()))
+        .arg("-o")
+        .arg(&harness_bin)
+        .arg(&harness_path)
+        .output()?;
+    assert!(
+        rustc_bin.status.success(),
+        "harness compile failed:\n{}",
+        output_text(&rustc_bin)
+    );
+    let harness_run = Command::new(&harness_bin).output()?;
+    assert!(
+        harness_run.status.success(),
+        "runtime harness assertions failed:\n{}",
+        output_text(&harness_run)
+    );
+
+    // Audit & type-check lean/DomainTypesEquiv.lean with real lean (0 sorry, 0 custom axiom).
+    let lean_path = crate_dir.join(DOMAIN_TYPES_CRATE_LEAN_FILE);
+    let lean_text = fs::read_to_string(&lean_path)?;
+    let lean_audit = audit_lean_proof_source(&lean_text);
+    assert_eq!(lean_audit.sorry_count, 0);
+    assert_eq!(lean_audit.custom_axiom_count, 0);
+    if let Some(lean_bin) = resolve_lean_binary() {
+        let lean_out = Command::new(&lean_bin).arg(&lean_path).output()?;
+        assert!(
+            lean_out.status.success(),
+            "real lean ({}) failed on 5-idiom DomainTypesEquiv.lean:\n{}",
+            lean_bin.display(),
+            output_text(&lean_out)
+        );
+    }
+
+    // Fail closed on unknown negated regex and unsupported mixed clauses.
+    for (filename, bad_ncl) in [
+        (
+            "bad-neg.ncl",
+            "{ BadNeg = std.contract.from_predicate (fun v => std.is_string v && !(std.string.is_match \"^foo$\" v)) }\n",
+        ),
+        (
+            "bad-mixed.ncl",
+            "{ BadMixed = std.contract.from_predicate (fun v => std.is_string v && std.string.is_match \"^[a-z]+$\" v && v != \"admin\") }\n",
+        ),
+    ] {
+        directory.write(filename, bad_ncl.as_bytes())?;
+        let bad_out_dir = directory.path.join(format!("out-{filename}"));
+        let bad_run = run(
+            &directory.path,
+            &[
+                "generate-domain-types",
+                "--file",
+                filename,
+                "--out-dir",
+                &bad_out_dir.to_string_lossy(),
+            ],
+        )?;
+        assert!(
+            !bad_run.status.success(),
+            "expected {filename} to fail closed: {}",
+            output_text(&bad_run)
+        );
+        assert!(!bad_out_dir.exists());
+    }
+
+    Ok(())
+}

@@ -1650,7 +1650,7 @@ fn collect_regex_patterns(key: &str, value: &serde_json::Value, patterns: &mut B
             let key_lower = key.to_ascii_lowercase();
             let looks_like_regex_key = matches!(
                 key_lower.as_str(),
-                "regex" | "pattern" | "match" | "re" | "expr"
+                "regex" | "pattern" | "match" | "match_any" | "not_match" | "re" | "expr"
             ) || key_lower.ends_with("_regex")
                 || key_lower.ends_with("_pattern")
                 || key_lower.ends_with("_re");

@@ -292,10 +292,10 @@ pub use vein::codegen::{
     AnchoredRegexSpec, CharClass, DOMAIN_TYPES_CODEGEN_NON_CLAIMS, DOMAIN_TYPES_CODEGEN_ROOT_LABEL,
     DOMAIN_TYPES_CODEGEN_SCHEMA_VERSION, DOMAIN_TYPES_CRATE_LEAN_FILE, DOMAIN_TYPES_CRATE_LIB_FILE,
     DOMAIN_TYPES_CRATE_MANIFEST_FILE, DOMAIN_TYPES_CRATE_TS_FILE, DOMAIN_TYPES_LEAN_FILE,
-    DOMAIN_TYPES_RUST_FILE, DOMAIN_TYPES_TS_FILE, DomainTypesCodegenOptions,
+    DOMAIN_TYPES_RUST_FILE, DOMAIN_TYPES_TS_FILE, DomainPredicateSpec, DomainTypesCodegenOptions,
     DomainTypesCodegenOutput, DomainTypesCodegenReceipt, GeneratedArtifactDigest,
-    GeneratedDomainTypeSpec, Quantifier, RegexSegment, generate_domain_types,
-    generate_domain_types_with_options, parse_anchored_ascii_regex,
+    GeneratedDomainTypeSpec, LengthGuard, LengthOp, NegatedPathGuard, Quantifier, RegexSegment,
+    generate_domain_types, generate_domain_types_with_options, parse_anchored_ascii_regex,
 };
 pub use vein::semantic_cutoff::{
     CtGateViolation, E_CERT_METADATA_INVALID, E_CT_GATE_VIOLATION, E_MANTLE_CAS_REUSE_INVALID,
