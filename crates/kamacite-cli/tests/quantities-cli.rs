@@ -149,6 +149,7 @@ fn generate_quantities_emits_no_std_crate_enforces_compile_time_algebra_and_prov
     let rust_out = directory.path.join("out/quantities.rs");
     let ts_out = directory.path.join("out/quantities.ts");
     let lean_out = directory.path.join("out/Quantities.lean");
+    let nssa_out = directory.path.join("out/quantities.nssa");
     let receipt_out = directory.path.join("out/receipt.json");
     let crate_dir = directory.path.join("fleet-quantities");
 
@@ -164,6 +165,8 @@ fn generate_quantities_emits_no_std_crate_enforces_compile_time_algebra_and_prov
             &ts_out.to_string_lossy(),
             "--lean-out",
             &lean_out.to_string_lossy(),
+            "--nssa-out",
+            &nssa_out.to_string_lossy(),
             "--receipt-out",
             &receipt_out.to_string_lossy(),
             "--emit-crate",
@@ -181,6 +184,7 @@ fn generate_quantities_emits_no_std_crate_enforces_compile_time_algebra_and_prov
 
     let rust_bytes = fs::read(&rust_out)?;
     let lean_bytes = fs::read(&lean_out)?;
+    let nssa_bytes = fs::read(&nssa_out)?;
     assert_eq!(
         stdout_receipt.rust_blake3,
         Blake3Hex::from_bytes(&rust_bytes)
@@ -189,6 +193,19 @@ fn generate_quantities_emits_no_std_crate_enforces_compile_time_algebra_and_prov
         stdout_receipt.lean_blake3,
         Blake3Hex::from_bytes(&lean_bytes)
     );
+    assert_eq!(
+        stdout_receipt.nssa_blake3,
+        Some(Blake3Hex::from_bytes(&nssa_bytes))
+    );
+    let nssa_text = String::from_utf8(nssa_bytes)?;
+    assert!(nssa_text.contains("fn timeout_ms_validate(%v: i64) -> i64 {"));
+    assert!(nssa_text.contains("fn timeout_ms_checked_add(%a: i64, %b: i64) -> i64 {"));
+    assert!(nssa_text.contains("fn timeout_ms_to_s(%v: i64) -> i64 {"));
+    assert!(!nssa_text.contains("fn timeout_ms_checked_neg("));
+    assert!(!nssa_text.contains("fn timestamp_ms_checked_add("));
+    assert!(nssa_text.contains("fn timestamp_ms_checked_sub(%a: i64, %b: i64) -> i64 {"));
+    assert!(nssa_text.contains("fn timestamp_ms_checked_add_diff(%p: i64, %delta: i64) -> i64 {"));
+    assert!(nssa_text.contains("fn clock_skew_ms_checked_neg(%v: i64) -> i64 {"));
 
     let crate_manifest = crate_dir.join(QUANTITY_CRATE_MANIFEST_FILE);
     let crate_lib = crate_dir.join(QUANTITY_CRATE_LIB_FILE);

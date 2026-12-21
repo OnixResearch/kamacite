@@ -243,10 +243,10 @@ pub use quantity_codegen::{
     DEFAULT_BANNED_RAW_QUANTITY_TYPES, DeclaredQuantityConversion, QUANTITY_CODEGEN_SCHEMA_VERSION,
     QUANTITY_CRATE_LIB_FILE, QUANTITY_CRATE_MANIFEST_FILE, QUANTITY_SPEC_SCHEMA_VERSION,
     QuantityCharacter, QuantityCodegenEntry, QuantityCodegenReceipt, QuantityContractSpec,
-    QuantitySpecDocument, build_quantity_receipt, emit_quantity_lean, emit_quantity_rust,
-    emit_quantity_typescript, parse_quantity_specs, parse_quantity_specs_json,
-    parse_quantity_specs_nickel, render_quantity_crate_manifest,
-    validate_and_normalize_quantity_specs,
+    QuantitySpecDocument, build_quantity_receipt, build_quantity_receipt_with_nssa,
+    emit_quantity_lean, emit_quantity_nssa, emit_quantity_rust, emit_quantity_typescript,
+    parse_quantity_specs, parse_quantity_specs_json, parse_quantity_specs_nickel,
+    render_quantity_crate_manifest, validate_and_normalize_quantity_specs,
 };
 pub use receipt::{
     ReceiptBody, ReceiptEnvelope, ReceiptError, WireReceiptEnvelope, canonical_json_bytes,

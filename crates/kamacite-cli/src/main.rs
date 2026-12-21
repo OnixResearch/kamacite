@@ -4173,7 +4173,7 @@ fn print_help() {
          kamacite-validate verify-nickel-equivalence --before PATH --after PATH [--output PATH] [--evaluator-command PATH]\n\
          kamacite-validate export-nickel-contracts --file PATH [--file PATH ...] [--out PATH] [--preserves-out PATH] [--evaluator-command PATH]\n\
          kamacite-validate generate-domain-types --file PATH [--file PATH ...] --out-dir DIR [--emit-crate CRATE_NAME] [--receipt-out PATH] [--preserves-out PATH] [--evaluator-command PATH]\n\
-         kamacite-validate generate-quantities --input PATH [--rust-out PATH] [--ts-out PATH] [--lean-out PATH] [--receipt-out PATH] [--emit-crate DIR] [--crate-name NAME] [--json]"
+         kamacite-validate generate-quantities --input PATH [--rust-out PATH] [--ts-out PATH] [--lean-out PATH] [--nssa-out PATH] [--receipt-out PATH] [--emit-crate DIR] [--crate-name NAME] [--json]"
     );
 }
 

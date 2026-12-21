@@ -14,9 +14,9 @@
 use super::super::{CliError, CliResult, EXIT_SUCCESS, next_path, next_value, read_ambient_path};
 use super::{write_generated_file, write_json};
 use kamacite_core::{
-    QUANTITY_CRATE_LIB_FILE, QUANTITY_CRATE_MANIFEST_FILE, build_quantity_receipt,
-    emit_quantity_lean, emit_quantity_rust, emit_quantity_typescript, parse_quantity_specs,
-    render_quantity_crate_manifest,
+    QUANTITY_CRATE_LIB_FILE, QUANTITY_CRATE_MANIFEST_FILE, build_quantity_receipt_with_nssa,
+    emit_quantity_lean, emit_quantity_nssa, emit_quantity_rust, emit_quantity_typescript,
+    parse_quantity_specs, render_quantity_crate_manifest,
 };
 use std::path::{Path, PathBuf};
 
@@ -28,6 +28,7 @@ pub struct GenerateQuantitiesArgs {
     rust_out: Option<PathBuf>,
     ts_out: Option<PathBuf>,
     lean_out: Option<PathBuf>,
+    nssa_out: Option<PathBuf>,
     receipt_out: Option<PathBuf>,
     emit_crate: Option<PathBuf>,
     crate_name: Option<String>,
@@ -41,6 +42,7 @@ pub fn parse_generate_quantities_args(
     let mut rust_out = None;
     let mut ts_out = None;
     let mut lean_out = None;
+    let mut nssa_out = None;
     let mut receipt_out = None;
     let mut emit_crate = None;
     let mut crate_name = None;
@@ -52,6 +54,7 @@ pub fn parse_generate_quantities_args(
             "--rust-out" => rust_out = Some(next_path(&mut args, "--rust-out")?),
             "--ts-out" => ts_out = Some(next_path(&mut args, "--ts-out")?),
             "--lean-out" => lean_out = Some(next_path(&mut args, "--lean-out")?),
+            "--nssa-out" => nssa_out = Some(next_path(&mut args, "--nssa-out")?),
             "--receipt-out" => receipt_out = Some(next_path(&mut args, "--receipt-out")?),
             "--emit-crate" => emit_crate = Some(next_path(&mut args, "--emit-crate")?),
             "--crate-name" => crate_name = Some(next_value(&mut args, "--crate-name")?),
@@ -72,6 +75,7 @@ pub fn parse_generate_quantities_args(
         rust_out,
         ts_out,
         lean_out,
+        nssa_out,
         receipt_out,
         emit_crate,
         crate_name,
@@ -101,7 +105,9 @@ pub fn run_generate_quantities(args: &GenerateQuantitiesArgs) -> CliResult<i32> 
         .map_err(|error| CliError(format!("TypeScript quantity codegen failed: {error}")))?;
     let lean_code = emit_quantity_lean(&specs)
         .map_err(|error| CliError(format!("Lean quantity codegen failed: {error}")))?;
-    let receipt = build_quantity_receipt(&specs, &rust_code, &lean_code);
+    let nssa_code = emit_quantity_nssa(&specs)
+        .map_err(|error| CliError(format!("Noble SSA quantity codegen failed: {error}")))?;
+    let receipt = build_quantity_receipt_with_nssa(&specs, &rust_code, &lean_code, &nssa_code);
 
     if let Some(rust_path) = args.rust_out.as_deref() {
         write_generated_file(rust_path, rust_code.as_bytes(), "Rust quantity module")?;
@@ -115,6 +121,9 @@ pub fn run_generate_quantities(args: &GenerateQuantitiesArgs) -> CliResult<i32> 
             lean_code.as_bytes(),
             "Lean quantity proof module",
         )?;
+    }
+    if let Some(nssa_path) = args.nssa_out.as_deref() {
+        write_generated_file(nssa_path, nssa_code.as_bytes(), "Noble SSA quantity module")?;
     }
     if let Some(crate_dir) = args.emit_crate.as_deref() {
         let crate_name = match args.crate_name.as_deref() {
