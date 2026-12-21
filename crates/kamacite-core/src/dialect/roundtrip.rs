@@ -18,6 +18,10 @@ use crate::identity::{
     DialectPayloadIdentity, Identity, IdentityDomain, IdentityDomainMarker, ProjectionIdentity,
     ReceiptIdentity, SourceIdentity, WireIdentity,
 };
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 pub const DIALECT_ROUNDTRIP_PROFILE_SCHEMA_VERSION: u32 = 1;

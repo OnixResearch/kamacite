@@ -22,8 +22,11 @@ use crate::identity::{
 };
 use crate::receipt::WireReceiptEnvelope;
 use crate::receipt::{RECEIPT_SCHEMA_VERSION, ReceiptEnvelope, ReceiptError, canonical_json_bytes};
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 
 pub const VALENCE_EXPORT_SCHEMA_VERSION: &str = "kamacite.valence_receipt_export.v1";
 pub const VALENCE_EXPORT_PROFILE_VERSION: &str = "kamacite.valence_receipt_export.v1";
@@ -812,7 +815,8 @@ mod tests {
     use super::*;
     use crate::identity::compute_identity;
     use crate::receipt::{ReceiptBody, ReceiptEnvelope};
-    use std::collections::BTreeMap;
+    use alloc::collections::BTreeMap;
+    use alloc::vec;
 
     const FIXTURE_ID: &str = "unit.valence.export.source";
     const ARTIFACT_CLASS: &str = "source-envelope";

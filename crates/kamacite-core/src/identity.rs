@@ -10,10 +10,11 @@
     )
 )]
 
+use alloc::string::{String, ToString};
+use core::fmt::{Display, Formatter};
+use core::hash::{Hash, Hasher};
+use core::marker::PhantomData;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::fmt::{Display, Formatter};
-use std::hash::{Hash, Hasher};
-use std::marker::PhantomData;
 
 pub const BLAKE3_HEX_LENGTH: usize = blake3::OUT_LEN * HEX_CHARS_PER_BYTE;
 const HEX_CHARS_PER_BYTE: usize = 2;
@@ -37,7 +38,7 @@ pub enum IdentityError {
 }
 
 impl Display for IdentityError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::EmptyHash => formatter.write_str("identity hash is empty"),
             Self::InvalidLength { actual, expected } => {
@@ -54,7 +55,7 @@ impl Display for IdentityError {
     }
 }
 
-impl std::error::Error for IdentityError {}
+impl core::error::Error for IdentityError {}
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -85,7 +86,7 @@ pub enum IdentityDomain {
 }
 
 impl Display for IdentityDomain {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> core::fmt::Result {
         let label = match self {
             Self::Source => "source",
             Self::CanonicalValue => "canonical-value",
@@ -468,8 +469,8 @@ impl<D: IdentityDomainMarker> Clone for Identity<D> {
     }
 }
 
-impl<D: IdentityDomainMarker> std::fmt::Debug for Identity<D> {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+impl<D: IdentityDomainMarker> core::fmt::Debug for Identity<D> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> core::fmt::Result {
         write!(formatter, "Identity<{}>({})", D::DOMAIN, self.hex.as_str())
     }
 }
@@ -483,13 +484,13 @@ impl<D: IdentityDomainMarker> PartialEq for Identity<D> {
 impl<D: IdentityDomainMarker> Eq for Identity<D> {}
 
 impl<D: IdentityDomainMarker> PartialOrd for Identity<D> {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl<D: IdentityDomainMarker> Ord for Identity<D> {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         self.hex.cmp(&other.hex)
     }
 }
@@ -544,8 +545,8 @@ impl<D: IdentityDomainMarker> Clone for IdentityRef<'_, D> {
 
 impl<D: IdentityDomainMarker> Copy for IdentityRef<'_, D> {}
 
-impl<D: IdentityDomainMarker> std::fmt::Debug for IdentityRef<'_, D> {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+impl<D: IdentityDomainMarker> core::fmt::Debug for IdentityRef<'_, D> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> core::fmt::Result {
         write!(
             formatter,
             "IdentityRef<{}>({})",

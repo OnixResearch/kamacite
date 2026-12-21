@@ -10,13 +10,14 @@
 
 use crate::diagnostic::Diagnostic;
 use crate::identity::{ReceiptIdentity, WireIdentity};
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt::{Display, Formatter};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::fmt::{Display, Formatter};
 
 pub const RECEIPT_SCHEMA_VERSION: &str = "kamacite.receipt.v1";
 const RECEIPT_CANONICAL_CODEC: &str = "kamacite-deterministic-json-receipt-projection-v1";
-const PRETTY_JSON_INDENT_SPACES: usize = 2;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ReceiptError {
@@ -24,7 +25,7 @@ pub enum ReceiptError {
 }
 
 impl Display for ReceiptError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Serialize(message) => {
                 write!(formatter, "receipt serialization failed: {message}")
@@ -33,7 +34,7 @@ impl Display for ReceiptError {
     }
 }
 
-impl std::error::Error for ReceiptError {}
+impl core::error::Error for ReceiptError {}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ReceiptBody {
@@ -123,19 +124,14 @@ pub fn canonical_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, ReceiptE
 }
 
 pub fn receipt_json(receipt: &ReceiptEnvelope) -> Result<String, ReceiptError> {
-    let mut buffer = Vec::new();
-    let formatter =
-        serde_json::ser::PrettyFormatter::with_indent(&[b' '; PRETTY_JSON_INDENT_SPACES]);
-    let mut serializer = serde_json::Serializer::with_formatter(&mut buffer, formatter);
-    receipt
-        .serialize(&mut serializer)
-        .map_err(|error| ReceiptError::Serialize(error.to_string()))?;
-    String::from_utf8(buffer).map_err(|error| ReceiptError::Serialize(error.to_string()))
+    serde_json::to_string_pretty(receipt)
+        .map_err(|error| ReceiptError::Serialize(error.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     const FIXTURE_ID: &str = "receipt.identity.separate";
     const ARTIFACT_CLASS: &str = "source-envelope";

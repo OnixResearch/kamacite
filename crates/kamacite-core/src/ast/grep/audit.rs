@@ -24,8 +24,11 @@
 use crate::diagnostic::{Diagnostic, DiagnosticCode};
 use crate::identity::{IdentityDomain, WireIdentity, compute_identity};
 use crate::receipt::canonical_json_bytes;
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 
 pub const AST_GREP_AUDIT_SCHEMA_VERSION: &str = "kamacite.ast-grep-audit.v1";
 pub const AST_GREP_RECORDED_ONLY_ROLE: &str = "recorded-only";
@@ -496,6 +499,8 @@ fn validate_computed_identity(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::ToString;
+    use alloc::vec;
 
     const RULE_BUNDLE_BYTES: &[u8] = b"rule-bundle";
     const RULE_BYTES: &[u8] = b"rule: ambient-process";

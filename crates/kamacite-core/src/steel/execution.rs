@@ -13,10 +13,15 @@
 )]
 
 use crate::{AdapterIdentity, WireIdentity};
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt::{self, Display};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
-use std::fmt::{self, Display};
 
 pub const STEEL_DTO_INTEGER_SCHEMA: &str = "kamacite.dto.integer-v1";
 pub const STEEL_DTO_MODULE_OUTPUT_SCHEMA: &str = "kamacite.dto.module-output-v1";
@@ -97,7 +102,7 @@ impl Display for SteelDtoViolation {
     }
 }
 
-impl std::error::Error for SteelDtoViolation {}
+impl core::error::Error for SteelDtoViolation {}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]

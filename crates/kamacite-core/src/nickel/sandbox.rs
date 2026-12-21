@@ -21,8 +21,12 @@
 use crate::diagnostic::{Diagnostic, DiagnosticCode};
 use crate::identity::{AdapterIdentity, IdentityDomain, WireIdentity};
 use crate::receipt::{ReceiptError, canonical_json_bytes};
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
 
 pub const NICKEL_SANDBOX_SCHEMA_VERSION: &str = "kamacite.nickel-sandbox.v1";
 pub const NICKEL_SANDBOX_KIND: &str = "bubblewrap-linux-v1";

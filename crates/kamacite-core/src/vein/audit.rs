@@ -1003,9 +1003,11 @@ pub fn default_vein_proof_cert_non_claims() -> Vec<String> {
 }
 
 /// Pure Lean 4 soundness scanner for `EquivCerts.lean` bundles.
-/// Counts `sorry`/`admit`/`sorryAx` placeholders and custom `axiom`
-/// declarations outside line comments (`--`), nested block comments
-/// (`/- ... -/`), string literals, and character literals.
+/// Counts `sorry`/`admit`/`sorryAx` placeholders, custom `axiom` declarations,
+/// soundness bypass primitives (`native_decide`, `Lean.ofReduceBool`,
+/// `implemented_by`, `extern`, `unsafe`, `opaque`, `partial`), and
+/// guillemet-escaped identifiers (`«...»`) outside line comments (`--`),
+/// nested block comments (`/- ... -/`), string literals, and character literals.
 #[must_use]
 pub fn audit_lean_proof_source(source: &str) -> LeanProofSoundnessAudit {
     let bytes = source.as_bytes();
@@ -1044,6 +1046,20 @@ pub fn audit_lean_proof_source(source: &str) -> LeanProofSoundnessAudit {
             index = index.saturating_add(2);
             continue;
         }
+        if current == Some(b'r')
+            && let Some((closed, next_pos)) = try_skip_lean_raw_string(bytes, index)
+        {
+            if !closed {
+                audit.custom_axiom_count = audit.custom_axiom_count.saturating_add(1);
+            }
+            index = next_pos;
+            continue;
+        }
+        if current == Some(b'!') && peek == Some(b'"') {
+            audit.custom_axiom_count = audit.custom_axiom_count.saturating_add(1);
+            index = audit_lean_interpolated_string(source, bytes, next_index, &mut audit);
+            continue;
+        }
         if current == Some(b'"') {
             index = skip_string_literal(bytes, index);
             continue;
@@ -1052,19 +1068,29 @@ pub fn audit_lean_proof_source(source: &str) -> LeanProofSoundnessAudit {
             index = skip_char_literal(bytes, index);
             continue;
         }
+        if is_lean_guillemet_open(bytes, index) {
+            let (inner_range, after_close) = scan_lean_escaped_ident(bytes, index);
+            match inner_range.and_then(|(start, end)| source.get(start..end)) {
+                Some("sorry" | "sorryAx" | "admit") => {
+                    audit.sorry_count = audit.sorry_count.saturating_add(1);
+                }
+                _ => {
+                    // Any escaped identifier (`«axiom»`, `«native_decide»`, or
+                    // arbitrary guillemet-obfuscated identifier / unclosed `«`)
+                    // is rejected fail-closed as a soundness bypass.
+                    audit.custom_axiom_count = audit.custom_axiom_count.saturating_add(1);
+                }
+            }
+            index = after_close;
+            continue;
+        }
         let Some(byte) = current else {
             break;
         };
         if is_lean_ident_start(byte) {
             let end = scan_lean_ident_end(bytes, index);
-            match source.get(index..end) {
-                Some("sorry" | "sorryAx" | "admit") => {
-                    audit.sorry_count = audit.sorry_count.saturating_add(1);
-                }
-                Some("axiom") => {
-                    audit.custom_axiom_count = audit.custom_axiom_count.saturating_add(1);
-                }
-                _ => {}
+            if let Some(token) = source.get(index..end) {
+                classify_lean_soundness_token(token, &mut audit);
             }
             index = end;
             continue;
@@ -1073,6 +1099,20 @@ pub fn audit_lean_proof_source(source: &str) -> LeanProofSoundnessAudit {
     }
 
     audit
+}
+
+fn classify_lean_soundness_token(token: &str, audit: &mut LeanProofSoundnessAudit) {
+    match token {
+        "sorry" | "sorryAx" | "admit" => {
+            audit.sorry_count = audit.sorry_count.saturating_add(1);
+        }
+        "axiom" | "native_decide" | "ofReduceBool" | "Lean.ofReduceBool" | "ofReduceNat"
+        | "Lean.ofReduceNat" | "trustCompiler" | "Lean.trustCompiler" | "csimp"
+        | "implemented_by" | "extern" | "unsafe" | "opaque" | "partial" => {
+            audit.custom_axiom_count = audit.custom_axiom_count.saturating_add(1);
+        }
+        _ => {}
+    }
 }
 
 /// Validates a Vein proof-carrying consolidation certificate and binds its
@@ -1696,6 +1736,109 @@ fn skip_line_comment(bytes: &[u8], start: usize) -> usize {
     cursor
 }
 
+fn try_skip_lean_raw_string(bytes: &[u8], start: usize) -> Option<(bool, usize)> {
+    if bytes.get(start) != Some(&b'r') {
+        return None;
+    }
+    let mut hashes = 0usize;
+    let mut cursor = start.saturating_add(1);
+    while bytes.get(cursor) == Some(&b'#') {
+        hashes = hashes.saturating_add(1);
+        cursor = cursor.saturating_add(1);
+    }
+    if bytes.get(cursor) != Some(&b'"') {
+        return None;
+    }
+    // Lean 4 raw string literal `r#*"..."#*`: no backslash escaping inside.
+    cursor = cursor.saturating_add(1);
+    while cursor < bytes.len() {
+        if bytes.get(cursor) == Some(&b'"') {
+            let mut matched = 0usize;
+            while matched < hashes
+                && bytes.get(cursor.saturating_add(1).saturating_add(matched)) == Some(&b'#')
+            {
+                matched = matched.saturating_add(1);
+            }
+            if matched == hashes {
+                return Some((true, cursor.saturating_add(1).saturating_add(hashes)));
+            }
+        }
+        cursor = cursor.saturating_add(1);
+    }
+    Some((false, bytes.len()))
+}
+
+fn audit_lean_interpolated_string(
+    source: &str,
+    bytes: &[u8],
+    quote_start: usize,
+    audit: &mut LeanProofSoundnessAudit,
+) -> usize {
+    let mut cursor = quote_start.saturating_add(1);
+    let mut escaped = false;
+    while cursor < bytes.len() {
+        let Some(&byte) = bytes.get(cursor) else {
+            return bytes.len();
+        };
+        if escaped {
+            escaped = false;
+            cursor = cursor.saturating_add(1);
+            continue;
+        }
+        if byte == b'\\' {
+            escaped = true;
+            cursor = cursor.saturating_add(1);
+            continue;
+        }
+        if byte == b'"' {
+            return cursor.saturating_add(1);
+        }
+        if byte == b'{' {
+            let expr_start = cursor.saturating_add(1);
+            let mut depth = 1usize;
+            cursor = expr_start;
+            while cursor < bytes.len() && depth > 0 {
+                let inner_b = bytes.get(cursor).copied();
+                if inner_b == Some(b'"') {
+                    cursor = skip_string_literal(bytes, cursor);
+                    continue;
+                }
+                if inner_b == Some(b'{') {
+                    depth = depth.saturating_add(1);
+                } else if inner_b == Some(b'}') {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        if let Some(expr_src) = source.get(expr_start..cursor) {
+                            let nested = audit_lean_proof_source(expr_src);
+                            audit.sorry_count =
+                                audit.sorry_count.saturating_add(nested.sorry_count);
+                            audit.custom_axiom_count = audit
+                                .custom_axiom_count
+                                .saturating_add(nested.custom_axiom_count);
+                        }
+                        cursor = cursor.saturating_add(1);
+                        break;
+                    }
+                }
+                cursor = cursor.saturating_add(1);
+            }
+            if depth > 0 {
+                if let Some(expr_src) = source.get(expr_start..bytes.len()) {
+                    let nested = audit_lean_proof_source(expr_src);
+                    audit.sorry_count = audit.sorry_count.saturating_add(nested.sorry_count);
+                    audit.custom_axiom_count = audit
+                        .custom_axiom_count
+                        .saturating_add(nested.custom_axiom_count);
+                }
+                return bytes.len();
+            }
+            continue;
+        }
+        cursor = cursor.saturating_add(1);
+    }
+    bytes.len()
+}
+
 fn skip_string_literal(bytes: &[u8], start: usize) -> usize {
     let mut cursor = start.saturating_add(1);
     let mut escaped = false;
@@ -1726,13 +1869,39 @@ fn skip_char_literal(bytes: &[u8], start: usize) -> usize {
     next
 }
 
+fn is_lean_guillemet_open(bytes: &[u8], index: usize) -> bool {
+    bytes.get(index) == Some(&0xC2) && bytes.get(index.saturating_add(1)) == Some(&0xAB)
+}
+
+fn is_lean_guillemet_close(bytes: &[u8], index: usize) -> bool {
+    bytes.get(index) == Some(&0xC2) && bytes.get(index.saturating_add(1)) == Some(&0xBB)
+}
+
+fn scan_lean_escaped_ident(bytes: &[u8], start: usize) -> (Option<(usize, usize)>, usize) {
+    let inner_start = start.saturating_add(2);
+    let mut cursor = inner_start;
+    for _ in inner_start..bytes.len() {
+        if cursor >= bytes.len() {
+            break;
+        }
+        if is_lean_guillemet_close(bytes, cursor) {
+            return (Some((inner_start, cursor)), cursor.saturating_add(2));
+        }
+        cursor = cursor.saturating_add(1);
+    }
+    (None, bytes.len())
+}
+
 fn scan_lean_ident_end(bytes: &[u8], start: usize) -> usize {
     let mut cursor = start.saturating_add(1);
     for _ in start..bytes.len() {
         let Some(&byte) = bytes.get(cursor) else {
             return bytes.len();
         };
-        if !is_lean_ident_continue(byte) {
+        if is_lean_guillemet_open(bytes, cursor)
+            || is_lean_guillemet_close(bytes, cursor)
+            || !is_lean_ident_continue(byte)
+        {
             return cursor;
         }
         cursor = cursor.saturating_add(1);
@@ -2493,5 +2662,91 @@ theorem equiv_digest_core (n : Nat) : n = n + 1 := trust_me_equiv n
             manifest.manifest_identity,
             compute_identity(IdentityDomain::Receipt, &manifest.preserves_bytes)
         );
+    }
+
+    #[test]
+    fn audit_lean_proof_source_rejects_every_soundness_bypass_and_escaped_ident() {
+        // Sorry-class tokens (direct + escaped)
+        for (label, src) in [
+            ("sorry", "theorem t : True := by sorry\n"),
+            ("sorryAx", "theorem t : False := sorryAx False false\n"),
+            ("admit", "theorem t : True := by admit\n"),
+            ("escaped_sorry", "theorem t : True := by «sorry»\n"),
+            ("escaped_sorryAx", "theorem t : False := «sorryAx» False\n"),
+            ("escaped_admit", "theorem t : True := by «admit»\n"),
+        ] {
+            let audit = audit_lean_proof_source(src);
+            assert!(
+                audit.sorry_count >= 1,
+                "expected sorry_count >= 1 for {label}: {audit:?}"
+            );
+        }
+
+        // Axiom & kernel/runtime bypass tokens (direct + escaped)
+        for (label, src) in [
+            ("axiom", "axiom fake : False\n"),
+            ("native_decide", "theorem t : 1 = 1 := by native_decide\n"),
+            (
+                "Lean.ofReduceBool",
+                "theorem t : True := Lean.ofReduceBool true rfl\n",
+            ),
+            (
+                "Lean.ofReduceNat",
+                "theorem t : 1 = 1 := Lean.ofReduceNat 1 rfl\n",
+            ),
+            (
+                "Lean.trustCompiler",
+                "theorem t : True := Lean.trustCompiler\n",
+            ),
+            ("csimp", "@[csimp] theorem fast_eq : f = g := rfl\n"),
+            (
+                "implemented_by",
+                "@[implemented_by fastImpl] def f : Nat := 0\n",
+            ),
+            ("extern", "@[extern \"c_fn\"] opaque g : Nat -> Nat\n"),
+            ("unsafe", "unsafe def h : Nat := 0\n"),
+            ("opaque", "opaque secret : Nat := 0\n"),
+            ("partial", "partial def loop (n : Nat) : Nat := loop n\n"),
+            ("escaped_axiom", "«axiom» fake : False\n"),
+            (
+                "escaped_native_decide",
+                "theorem t : 1 = 1 := by «native_decide»\n",
+            ),
+            ("escaped_arbitrary", "def «obfuscated» : Nat := 0\n"),
+            ("unclosed_guillemet", "def «unclosed : Nat := 0\n"),
+            (
+                "raw_string_backslash_bypass",
+                "def a := r#\"\\\"#\naxiom fake : False\ndef b := \"#\"\n",
+            ),
+            ("unclosed_raw_string", "def a := r#\"unterminated\n"),
+            ("interpolated_string_sorry", "def x := s!\"{by sorry}\"\n"),
+            ("interpolated_message_string", "def y := m!\"hello\"\n"),
+        ] {
+            let audit = audit_lean_proof_source(src);
+            assert!(
+                audit.custom_axiom_count >= 1,
+                "expected custom_axiom_count >= 1 for {label}: {audit:?}"
+            );
+        }
+
+        // Interpolated string containing `sorry` MUST count BOTH the interpolation bypass AND `sorry`.
+        let interp_sorry = audit_lean_proof_source("def x := s!\"{by sorry}\"\n");
+        assert!(
+            interp_sorry.sorry_count >= 1 && interp_sorry.custom_axiom_count >= 1,
+            "interpolated string sorry must flag both sorry and custom_axiom: {interp_sorry:?}"
+        );
+
+        // Comments and string literals (including valid closed raw strings) must NOT produce false positives.
+        let clean_with_comments = r##"
+-- native_decide Lean.ofReduceBool Lean.ofReduceNat Lean.trustCompiler csimp implemented_by extern unsafe opaque partial «axiom» «sorry»
+/- nested /- sorry axiom native_decide unsafe -/ opaque partial -/
+def doc : String := "native_decide Lean.ofReduceBool implemented_by extern unsafe opaque partial «axiom»"
+def rawDoc : String := r#"sorry axiom native_decide \"#
+theorem equiv_ok (n : Nat) : n = n := by
+  decide
+"##;
+        let clean_audit = audit_lean_proof_source(clean_with_comments);
+        assert_eq!(clean_audit.sorry_count, 0);
+        assert_eq!(clean_audit.custom_axiom_count, 0);
     }
 }

@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![allow(
     unexpected_cfgs,
@@ -20,38 +21,54 @@
 #![deny(clippy::unreachable)]
 #![deny(clippy::unwrap_used)]
 
+extern crate alloc;
+
+#[cfg(feature = "std")]
 #[path = "application/host/binding.rs"]
 mod application_host_binding;
 #[path = "ast/grep/audit.rs"]
 mod ast_grep_audit;
+#[cfg(feature = "std")]
 pub mod bend_hvm2;
 mod diagnostic;
 #[path = "dialect/roundtrip.rs"]
 mod dialect_roundtrip;
+#[cfg(feature = "std")]
 #[path = "docs/generation.rs"]
 mod docs_generation;
+#[cfg(feature = "std")]
 #[path = "evidence/chain.rs"]
 mod evidence_chain;
+#[cfg(feature = "std")]
 mod fixture;
+#[cfg(feature = "std")]
 #[path = "function/address.rs"]
 mod function_address;
 mod identity;
+#[cfg(feature = "std")]
 #[path = "manifest/freshness.rs"]
 mod manifest_freshness;
+#[cfg(feature = "std")]
 #[path = "nickel/preserves.rs"]
 mod nickel_preserves;
 #[path = "nickel/sandbox.rs"]
 mod nickel_sandbox;
+#[cfg(feature = "std")]
 #[path = "preserves/codec.rs"]
 mod preserves_codec;
+#[cfg(feature = "std")]
 #[path = "proof/evidence.rs"]
 mod proof_evidence;
 mod receipt;
+#[cfg(feature = "std")]
 #[path = "semantic/operation.rs"]
 mod semantic_operation;
+#[cfg(feature = "std")]
 #[path = "semantic/operation/valence.rs"]
 mod semantic_operation_valence;
+#[cfg(feature = "std")]
 mod spacewasm;
+#[cfg(feature = "std")]
 #[path = "spacewasm/valence.rs"]
 mod spacewasm_valence;
 #[path = "steel/execution.rs"]
@@ -59,13 +76,17 @@ mod steel_execution;
 #[path = "valence/export.rs"]
 mod valence_export;
 pub mod vein;
+#[cfg(feature = "std")]
 pub use vein::envelope as vein_envelope;
+#[cfg(feature = "std")]
 #[path = "wasm/component.rs"]
 mod wasm_component;
+#[cfg(feature = "std")]
 #[path = "wasm/component/valence.rs"]
 mod wasm_component_valence;
 pub mod world_commit;
 
+#[cfg(feature = "std")]
 pub use application_host_binding::{
     APPLICATION_HOST_BINDING_RECEIPT_ROOT_LABEL, APPLICATION_HOST_BINDING_RECEIPT_SCHEMA,
     APPLICATION_HOST_BINDING_ROOT_LABEL, APPLICATION_HOST_BINDING_SCHEMA_VERSION,
@@ -92,6 +113,7 @@ pub use dialect_roundtrip::{
     dialect_roundtrip_profile, dialect_roundtrip_valence_projection,
     validate_dialect_roundtrip_input, validate_dialect_roundtrip_json_projection,
 };
+#[cfg(feature = "std")]
 pub use docs_generation::{
     DOCS_CONFIG_SCHEMA_VERSION, DOCUMENTATION_IR_SCHEMA_VERSION, DocsActionEvidenceInput,
     DocsActionKind, DocsActionOutcome, DocsAssemblyInput, DocsCompletionState,
@@ -104,6 +126,7 @@ pub use docs_generation::{
     validate_documentation_render_output, validate_language_documentation_facts,
     validate_wasm_execution_record, validate_wasm_runner_profile,
 };
+#[cfg(feature = "std")]
 pub use evidence_chain::{
     EVIDENCE_CHAIN_CANONICAL_CODEC, EVIDENCE_CHAIN_ENVELOPE_SCHEMA_VERSION,
     EVIDENCE_CHAIN_JSON_PROJECTION, EvidenceChainEnvelope, EvidenceChainEnvelopeBody,
@@ -113,6 +136,7 @@ pub use evidence_chain::{
     evidence_chain_json_projection, function_address_evidence_chain_input,
     validate_evidence_chain_envelope_input, validate_evidence_chain_json_projection,
 };
+#[cfg(feature = "std")]
 pub use fixture::{
     AdapterReceiptInput, AlgebraicEffectInput, ArtifactClass, CanonicalValueInput,
     CapabilityShellInput, DocumentationCellDescriptor, DocumentationCellInput,
@@ -128,6 +152,7 @@ pub use fixture::{
     fixture_expected_canonical_artifact, render_documentation_projection, validate_fixture,
     validate_fixture_suite, validate_fsm_descriptor,
 };
+#[cfg(feature = "std")]
 pub use function_address::{
     FUNCTION_ADDRESS_CANONICAL_CODEC, FUNCTION_ADDRESS_JSON_PROJECTION,
     FUNCTION_ADDRESS_PRODUCER_PROFILE_SCHEMA_VERSION, FUNCTION_ADDRESS_RECEIPT_SCHEMA_VERSION,
@@ -169,6 +194,7 @@ pub use identity::{
     SourceDomain, SourceIdentity, SourceIdentityRef, TargetArtifactDomain, TargetArtifactIdentity,
     TargetArtifactIdentityRef, WireIdentity, compute_identity,
 };
+#[cfg(feature = "std")]
 pub use manifest_freshness::{
     MANIFEST_EVALUATOR_DESCRIPTOR, MANIFEST_EVALUATOR_PROFILE,
     MANIFEST_GENERATION_PRESERVES_ROOT_LABEL, MANIFEST_GENERATION_PRESERVES_VERSION,
@@ -176,6 +202,7 @@ pub use manifest_freshness::{
     ManifestGenerationReceiptBody, ManifestGenerationValidation, build_manifest_generation_receipt,
     validate_manifest_generation_receipt,
 };
+#[cfg(feature = "std")]
 pub use nickel_preserves::{
     AdmittedNickelJsonExport, NICKEL_EXPORT_MANIFEST_SCHEMA_V3, NICKEL_EXPORT_RECEIPT_SCHEMA_V3,
     NICKEL_PRESERVES_MAPPING_PROFILE, NICKEL_PRESERVES_PROFILE_SCHEMA,
@@ -194,12 +221,14 @@ pub use nickel_sandbox::{
     nickel_sandbox_evidence_identity, nickel_sandbox_observed_facts, nickel_sandbox_profile,
     validate_nickel_sandbox, validate_nickel_sandbox_profile,
 };
+#[cfg(feature = "std")]
 pub use preserves_codec::{
     CanonicalPreservesArtifact, PRESERVES_CANONICAL_CODEC, PRESERVES_LEGACY_PREFIXED_JSON_CODEC,
     PRESERVES_PACKAGE_VERSION, PRESERVES_SPEC_VERSION, PreservesCodecError, PreservesLimits,
     PreservesSchema, PreservesSyntax, canonicalize_preserves, decode_typed_preserves,
     encode_typed_preserves, verify_typed_preserves,
 };
+#[cfg(feature = "std")]
 pub use proof_evidence::{
     TRELLIS_PROOF_PROFILE_CANONICAL_CODEC, TRELLIS_PROOF_PROFILE_JSON_PROJECTION,
     TRELLIS_PROOF_PROFILE_SCHEMA_VERSION, TrellisProofEvidenceEnvelope, TrellisProofEvidenceInput,
@@ -213,6 +242,7 @@ pub use receipt::{
     ReceiptBody, ReceiptEnvelope, ReceiptError, WireReceiptEnvelope, canonical_json_bytes,
     receipt_json,
 };
+#[cfg(feature = "std")]
 pub use semantic_operation::{
     CompatibilityContext, ContinuationContract, IdentifiedSemanticOperation,
     IdentifiedSemanticOperationCompatibility, LEGACY_EFFECT_OPERATION_SCHEMA_VERSION,
@@ -229,12 +259,14 @@ pub use semantic_operation::{
     preview_semantic_operation_migration, require_exact_semantic_operation,
     semantic_operation_descriptor, validate_semantic_operation_reference_bundle,
 };
+#[cfg(feature = "std")]
 pub use semantic_operation_valence::{
     SEMANTIC_OPERATION_VALENCE_SCHEMA, SemanticOperationValenceArtifact,
     SemanticOperationValenceEdge, SemanticOperationValenceInput,
     SemanticOperationValenceProjection, SemanticOperationValenceProjectionBody,
     SemanticOperationValenceRole, project_semantic_operation_to_valence,
 };
+#[cfg(feature = "std")]
 pub use spacewasm::{
     SPACEWASM_ABI_PROFILE_ID, SPACEWASM_ADAPTER_KIND, SPACEWASM_ARTIFACT_KIND,
     SPACEWASM_DESCRIPTOR_SCHEMA, SPACEWASM_MANTLE_BUNDLE_ID, SPACEWASM_MANTLE_REVISION,
@@ -250,6 +282,7 @@ pub use spacewasm::{
     validate_spacewasm_canonical_output, validate_spacewasm_static,
     validate_spacewasm_static_receipt,
 };
+#[cfg(feature = "std")]
 pub use spacewasm_valence::{
     SPACEWASM_VALENCE_PROJECTION_SCHEMA, SpaceWasmValenceArtifact, SpaceWasmValenceEdge,
     SpaceWasmValenceProjection, SpaceWasmValenceProjectionBody, SpaceWasmValenceProjectionError,
@@ -271,6 +304,7 @@ pub use valence_export::{
     ValenceReceiptExportResult, ValidatedValenceExportConformance, admit_valence_conformance,
     export_identity_key, export_valence_receipt, valence_conformance_identity,
 };
+#[cfg(feature = "std")]
 pub use vein::audit::{
     CompilerLabAuditEvidence, CompilerLabAuditInput, EvaluatedNickelContractFile,
     LeanProofSoundnessAudit, NickelContractBinding, NickelContractFileInput,
@@ -293,10 +327,16 @@ pub use vein::codegen::{
     DOMAIN_TYPES_CODEGEN_SCHEMA_VERSION, DOMAIN_TYPES_CRATE_LEAN_FILE, DOMAIN_TYPES_CRATE_LIB_FILE,
     DOMAIN_TYPES_CRATE_MANIFEST_FILE, DOMAIN_TYPES_CRATE_TS_FILE, DOMAIN_TYPES_LEAN_FILE,
     DOMAIN_TYPES_RUST_FILE, DOMAIN_TYPES_TS_FILE, DomainPredicateSpec, DomainTypesCodegenOptions,
-    DomainTypesCodegenOutput, DomainTypesCodegenReceipt, GeneratedArtifactDigest,
-    GeneratedDomainTypeSpec, LengthGuard, LengthOp, NegatedPathGuard, Quantifier, RegexSegment,
-    generate_domain_types, generate_domain_types_with_options, parse_anchored_ascii_regex,
+    GeneratedArtifactDigest, GeneratedDomainTypeSpec, LengthGuard, LengthOp, NegatedPathGuard,
+    Quantifier, RecordFieldSpec, RecordFieldType, RecordSchemaCodegenOutput, RecordSchemaSpec,
+    RegexSegment, TS_ASCII_NON_NEWLINE_CLASS, generate_record_schema, parse_anchored_ascii_regex,
 };
+#[cfg(feature = "std")]
+pub use vein::codegen::{
+    DomainTypesCodegenOutput, DomainTypesCodegenReceipt, generate_domain_types,
+    generate_domain_types_with_options,
+};
+#[cfg(feature = "std")]
 pub use vein::semantic_cutoff::{
     CtGateViolation, E_CERT_METADATA_INVALID, E_CT_GATE_VIOLATION, E_MANTLE_CAS_REUSE_INVALID,
     E_OCTET_DIFF_GATE_FAILED, E_RECIPE_DIGEST_MISMATCH, E_RECIPE_INVALID_PAYLOAD,
@@ -315,6 +355,7 @@ pub use vein::semantic_cutoff::{
     default_semantic_cutoff_non_claims, evaluate_semantic_cutoff_cert,
     evaluate_semantic_early_cutoff, verify_semantic_cutoff_cert_integrity,
 };
+#[cfg(feature = "std")]
 pub use wasm_component::{
     WASM_COMPONENT_ARTIFACT_KIND, WASM_COMPONENT_DESCRIPTOR_SCHEMA,
     WASM_COMPONENT_MATERIALIZATION_SCHEMA, WASM_COMPONENT_PROFILE_ID,
@@ -337,6 +378,7 @@ pub use wasm_component::{
     validate_wasm_component_mantle_handoff, validate_wasm_component_static,
     validate_wasm_component_static_receipt,
 };
+#[cfg(feature = "std")]
 pub use wasm_component_valence::{
     WASM_COMPONENT_VALENCE_PROJECTION_SCHEMA, WasmComponentValenceArtifact,
     WasmComponentValenceEdge, WasmComponentValenceProjection, WasmComponentValenceProjectionBody,

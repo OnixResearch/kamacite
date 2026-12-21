@@ -143,8 +143,16 @@ mod tests {
                 "kamacite-core Cargo.toml must not depend on I/O crate `{forbidden_dep}`"
             );
         }
-        assert!(CORE_MANIFEST.contains("preserves.workspace = true"));
-        assert!(CORE_MANIFEST.contains("blake3.workspace = true"));
+        assert!(
+            CORE_MANIFEST.contains("preserves.workspace = true")
+                || CORE_MANIFEST.contains("preserves = { workspace = true"),
+            "kamacite-core Cargo.toml must inherit preserves from workspace"
+        );
+        assert!(
+            CORE_MANIFEST.contains("blake3.workspace = true")
+                || CORE_MANIFEST.contains("blake3 = { workspace = true"),
+            "kamacite-core Cargo.toml must inherit blake3 from workspace"
+        );
     }
 
     #[test]

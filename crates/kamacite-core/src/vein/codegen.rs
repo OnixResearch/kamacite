@@ -23,17 +23,29 @@
 //! invalid or colliding type names, or failed/incomplete Nickel contract manifests.
 
 use crate::diagnostic::{Diagnostic, DiagnosticCode};
-use crate::identity::{Blake3Hex, IdentityDomain, WireIdentity, compute_identity};
+use crate::identity::{Blake3Hex, WireIdentity};
+#[cfg(feature = "std")]
+use crate::identity::{IdentityDomain, compute_identity};
+#[cfg(feature = "std")]
 use crate::preserves_codec::{
     PRESERVES_CANONICAL_CODEC, PreservesLimits, PreservesSchema, encode_typed_preserves,
 };
+#[cfg(feature = "std")]
 use crate::vein::audit::{
     NickelContractsManifest, VEIN_LEAN_LANGUAGE, VEIN_NICKEL_CONTRACTS_SCHEMA_VERSION,
     VeinSourceEnvelope, audit_lean_proof_source,
 };
+use alloc::boxed::Box;
+#[cfg(feature = "std")]
+use alloc::collections::BTreeMap;
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::{String, ToString};
+#[cfg(any(feature = "std", test))]
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt::Write as _;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
 pub const DOMAIN_TYPES_CODEGEN_SCHEMA_VERSION: &str = "kamacite.domain-types-codegen.v1";
 pub const DOMAIN_TYPES_CODEGEN_ROOT_LABEL: &str = "kamacite-domain-types-codegen-v1";
@@ -57,9 +69,11 @@ pub const DOMAIN_TYPES_CODEGEN_NON_CLAIMS: &[&str] = &[
 const REQUIREMENT_CODEGEN_INPUT: &str = "kamacite.vein_codegen.input";
 const REQUIREMENT_CODEGEN_REGEX: &str = "kamacite.vein_codegen.regex";
 const REQUIREMENT_CODEGEN_NAME: &str = "kamacite.vein_codegen.type_name";
+#[cfg(feature = "std")]
 const REQUIREMENT_CODEGEN_RECEIPT: &str = "kamacite.vein_codegen.receipt";
 
 const MAX_QUANTIFIER_BOUND: usize = 65_535;
+#[cfg(feature = "std")]
 const MAX_CRATE_NAME_LEN: usize = 64;
 
 /// Admitted ASCII character-class predicate inside an anchored regex.
@@ -67,7 +81,9 @@ const MAX_CRATE_NAME_LEN: usize = 64;
 pub enum CharClass {
     /// Sorted, merged inclusive ASCII byte ranges (e.g. `[('0','9'), ('a','f')]`).
     Ranges(Vec<(u8, u8)>),
-    /// `.` matching any non-newline ASCII/UTF-8 byte (`b != b'\n' && b != b'\r'`).
+    /// `.` restricted strictly to ASCII non-newline bytes (`0x00..=0x7F`
+    /// excluding `\n` and `\r`), ensuring 100% agreement between Rust UTF-8
+    /// byte checks, TypeScript UTF-16 regexes, and Lean 4 byte predicates.
     AnyNonNewline,
 }
 
@@ -75,7 +91,7 @@ impl CharClass {
     /// Returns `true` if `byte` is accepted by this character class.
     pub fn contains_byte(&self, byte: u8) -> bool {
         match self {
-            Self::AnyNonNewline => byte != b'\n' && byte != b'\r',
+            Self::AnyNonNewline => byte.is_ascii() && byte != b'\n' && byte != b'\r',
             Self::Ranges(ranges) => ranges
                 .iter()
                 .any(|&(start, end)| byte >= start && byte <= end),
@@ -163,6 +179,7 @@ impl LengthOp {
         }
     }
 
+    #[cfg(feature = "std")]
     const fn symbol(self) -> &'static str {
         match self {
             Self::Gt => ">",
@@ -204,6 +221,7 @@ impl NegatedPathGuard {
         }
     }
 
+    #[cfg(feature = "std")]
     const fn display_pattern(self) -> &'static str {
         match self {
             Self::NoLeadingSlash => "!^/",
@@ -372,6 +390,7 @@ pub struct GeneratedArtifactDigest {
 }
 
 /// Canonical Preserves-bound receipt for a domain-types codegen run.
+#[cfg(feature = "std")]
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DomainTypesCodegenReceipt {
     pub schema_version: String,
@@ -388,6 +407,7 @@ pub struct DomainTypesCodegenReceipt {
 }
 
 /// Complete pure output of `generate_domain_types` / `generate_domain_types_with_options`.
+#[cfg(feature = "std")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DomainTypesCodegenOutput {
     pub cargo_toml: Option<String>,
@@ -397,6 +417,7 @@ pub struct DomainTypesCodegenOutput {
     pub receipt: DomainTypesCodegenReceipt,
 }
 
+#[cfg(feature = "std")]
 #[derive(Serialize)]
 #[serde(rename = "kamacite-domain-types-codegen-v1")]
 struct DomainTypesCodegenReceiptBody<'a> {
@@ -409,6 +430,7 @@ struct DomainTypesCodegenReceiptBody<'a> {
     non_claims: &'a [String],
 }
 
+#[cfg(feature = "std")]
 #[derive(Clone, Debug)]
 struct ResolvedContract {
     type_name: String,
@@ -912,7 +934,7 @@ fn parse_quantifier(
                 return Err(regex_err("unterminated `{...}` quantifier".to_string()));
             };
             let close_idx = index + 1 + close_rel;
-            let content = std::str::from_utf8(&bytes[index + 1..close_idx])
+            let content = core::str::from_utf8(&bytes[index + 1..close_idx])
                 .map_err(|_| regex_err("non-UTF-8 quantifier".to_string()))?;
             reject_lazy_modifier(bytes, close_idx + 1, regex_err)?;
             let quantifier = if let Some((min_str, max_str)) = content.split_once(',') {
@@ -1013,6 +1035,7 @@ fn normalize_byte_ranges(mut ranges: Vec<(u8, u8)>) -> Vec<(u8, u8)> {
 /// Generates `domain_types.rs`, `domain_types.ts`, `DomainTypesEquiv.lean`, and
 /// a canonical Preserves receipt (`kamacite.domain-types-codegen.v1`) from an
 /// evaluated [`NickelContractsManifest`].
+#[cfg(feature = "std")]
 pub fn generate_domain_types(
     manifest: &NickelContractsManifest,
 ) -> Result<DomainTypesCodegenOutput, Vec<Diagnostic>> {
@@ -1022,6 +1045,7 @@ pub fn generate_domain_types(
 /// Generates domain-type artifacts with explicit [`DomainTypesCodegenOptions`],
 /// supporting either standalone module emission or workspace-ready `#![no_std]`
 /// Cargo crate emission (`options.emit_crate = Some(crate_name)`).
+#[cfg(feature = "std")]
 pub fn generate_domain_types_with_options(
     manifest: &NickelContractsManifest,
     options: &DomainTypesCodegenOptions,
@@ -1189,6 +1213,7 @@ pub fn generate_domain_types_with_options(
     })
 }
 
+#[cfg(feature = "std")]
 fn validate_crate_name(raw_name: &str) -> Result<String, Diagnostic> {
     let err = |message: &str| {
         Diagnostic::new(
@@ -1219,6 +1244,7 @@ fn validate_crate_name(raw_name: &str) -> Result<String, Diagnostic> {
     Ok(raw_name.to_string())
 }
 
+#[cfg(feature = "std")]
 fn render_cargo_toml(crate_name: &str) -> String {
     let mut out = String::new();
     out.push_str("# Generated by kamacite-validate generate-domain-types\n");
@@ -1238,12 +1264,14 @@ fn render_cargo_toml(crate_name: &str) -> String {
     out
 }
 
+#[cfg(feature = "std")]
 #[derive(Deserialize)]
 struct StructuredLengthGuardPayload {
     op: String,
     value: usize,
 }
 
+#[cfg(feature = "std")]
 #[derive(Deserialize)]
 struct StructuredPredicatePayload {
     #[serde(rename = "__kamacite_predicate")]
@@ -1262,6 +1290,7 @@ struct StructuredPredicatePayload {
     not_match: Vec<String>,
 }
 
+#[cfg(feature = "std")]
 fn parse_structured_predicate_binding(
     binding_name: &str,
     source_path: &str,
@@ -1374,6 +1403,7 @@ fn parse_structured_predicate_binding(
     }))
 }
 
+#[cfg(feature = "std")]
 fn format_display_pattern(
     nullable: bool,
     length_guards: &[LengthGuard],
@@ -1404,11 +1434,13 @@ fn format_display_pattern(
     }
 }
 
+#[cfg(feature = "std")]
 fn resolve_contracts(
     manifest: &NickelContractsManifest,
 ) -> Result<Vec<ResolvedContract>, Vec<Diagnostic>> {
     let mut diagnostics = Vec::new();
     let mut by_type_name: BTreeMap<String, ResolvedContract> = BTreeMap::new();
+    let mut by_const_name: BTreeMap<String, (String, String)> = BTreeMap::new();
 
     for file in &manifest.files {
         if let Some(error) = file.error.as_deref() {
@@ -1494,6 +1526,24 @@ fn resolve_contracts(
                 }
                 continue;
             }
+            let const_name = to_screaming_snake_case(&type_name);
+            if let Some((first_type, first_binding)) = by_const_name.get(&const_name) {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagnosticCode::DuplicateArtifactIdentity,
+                        REQUIREMENT_CODEGEN_NAME,
+                        "vein.codegen.const_name",
+                        "distinct domain-type names collide on the same TypeScript SCREAMING_SNAKE_CASE constant name",
+                    )
+                    .with_detail("const_name", const_name)
+                    .with_detail("first_type", first_type.clone())
+                    .with_detail("first_binding", first_binding.clone())
+                    .with_detail("second_type", type_name)
+                    .with_detail("second_binding", binding.name.clone()),
+                );
+                continue;
+            }
+            by_const_name.insert(const_name, (type_name.clone(), binding.name.clone()));
             by_type_name.insert(
                 type_name.clone(),
                 ResolvedContract {
@@ -1576,22 +1626,66 @@ fn normalize_type_name(binding_name: &str) -> Result<String, Diagnostic> {
 fn is_reserved_type_name(name: &str) -> bool {
     matches!(
         name,
+        // Generated harness / shared core types
         "DomainTypeError"
+            // Rust prelude & imported trait/type names
             | "String"
             | "Result"
             | "Option"
             | "Self"
             | "Error"
+            | "Deref"
+            | "AsRef"
+            | "TryFrom"
+            | "From"
+            | "Into"
+            | "TryInto"
+            | "Clone"
+            | "Copy"
+            | "Eq"
+            | "PartialEq"
+            | "Ord"
+            | "PartialOrd"
+            | "Hash"
+            | "Debug"
+            | "Display"
+            | "Default"
+            | "Drop"
+            | "Iterator"
+            | "Vec"
+            | "Box"
+            | "BTreeMap"
+            | "Send"
+            | "Sync"
+            | "Serialize"
+            | "Deserialize"
+            // TypeScript / ECMAScript built-ins
             | "Object"
             | "Number"
             | "Boolean"
+            | "Symbol"
+            | "Array"
+            | "Record"
+            | "Map"
+            | "Set"
+            | "Function"
+            | "RegExp"
+            | "Date"
+            | "Promise"
+            | "BigInt"
+            // Lean 4 core types & universe keywords
             | "Nat"
             | "Bool"
             | "List"
             | "UInt8"
+            | "Type"
+            | "Prop"
+            | "Sort"
+            | "ByteArray"
     )
 }
 
+#[cfg(feature = "std")]
 fn build_artifact_digest(
     filename: &str,
     language: &str,
@@ -1624,6 +1718,7 @@ fn sort_dedup_diagnostics(mut diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
 // 1. Rust `#![no_std]` + `extern crate alloc;` code generator
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "std")]
 fn render_rust_module(contracts: &[ResolvedContract], include_serde: bool) -> String {
     let mut out = String::new();
     out.push_str("#![no_std]\n");
@@ -1657,6 +1752,7 @@ fn render_rust_module(contracts: &[ResolvedContract], include_serde: bool) -> St
     out
 }
 
+#[cfg(feature = "std")]
 fn count_segment_char_classes(segments: &[RegexSegment]) -> usize {
     segments
         .iter()
@@ -1668,6 +1764,7 @@ fn count_segment_char_classes(segments: &[RegexSegment]) -> usize {
         .sum()
 }
 
+#[cfg(feature = "std")]
 fn rust_byte_fn_name(prefix: &str, seg_idx: usize, use_simple_name: bool) -> String {
     if use_simple_name {
         "is_valid_byte".to_string()
@@ -1678,6 +1775,7 @@ fn rust_byte_fn_name(prefix: &str, seg_idx: usize, use_simple_name: bool) -> Str
     }
 }
 
+#[cfg(feature = "std")]
 fn render_rust_segment_byte_fns(
     out: &mut String,
     segments: &[RegexSegment],
@@ -1707,6 +1805,7 @@ fn render_rust_segment_byte_fns(
     }
 }
 
+#[cfg(feature = "std")]
 fn render_rust_newtype(out: &mut String, contract: &ResolvedContract, include_serde: bool) {
     let name = &contract.type_name;
     let pattern_lit = escape_rust_string(&contract.spec.display_pattern);
@@ -1847,6 +1946,7 @@ fn render_rust_newtype(out: &mut String, contract: &ResolvedContract, include_se
     }
 }
 
+#[cfg(feature = "std")]
 fn render_rust_is_valid_body(
     out: &mut String,
     spec: &DomainPredicateSpec,
@@ -1894,6 +1994,7 @@ fn render_rust_is_valid_body(
     }
 }
 
+#[cfg(feature = "std")]
 fn render_rust_segments_body(
     out: &mut String,
     segments: &[RegexSegment],
@@ -2019,6 +2120,7 @@ fn render_rust_segments_body(
     }
 }
 
+#[cfg(feature = "std")]
 fn render_rust_len_expr(len_var: &str, quantifier: &Quantifier) -> Option<String> {
     match quantifier {
         Quantifier::Exact(len) => Some(format!("{len_var} == {len}")),
@@ -2034,6 +2136,7 @@ fn render_rust_len_expr(len_var: &str, quantifier: &Quantifier) -> Option<String
     }
 }
 
+#[cfg(feature = "std")]
 fn format_rust_byte_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 3);
     out.push_str("b\"");
@@ -2051,9 +2154,10 @@ fn format_rust_byte_string(value: &str) -> String {
     out
 }
 
+#[cfg(feature = "std")]
 fn render_rust_char_class_expr(class: &CharClass) -> String {
     match class {
-        CharClass::AnyNonNewline => "b != b'\\n' && b != b'\\r'".to_string(),
+        CharClass::AnyNonNewline => "b.is_ascii() && b != b'\\n' && b != b'\\r'".to_string(),
         CharClass::Ranges(ranges) => {
             let arms: Vec<String> = ranges
                 .iter()
@@ -2074,6 +2178,7 @@ fn render_rust_char_class_expr(class: &CharClass) -> String {
     }
 }
 
+#[cfg(feature = "std")]
 fn format_rust_byte_lit(byte: u8) -> String {
     match byte {
         b'\'' => "b'\\''".to_string(),
@@ -2091,6 +2196,7 @@ fn escape_rust_string(value: &str) -> String {
 // 2. TypeScript branded types + runtime type-guard generator
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "std")]
 fn render_typescript_module(contracts: &[ResolvedContract]) -> String {
     let mut out = String::new();
     out.push_str(
@@ -2192,9 +2298,16 @@ fn render_typescript_module(contracts: &[ResolvedContract]) -> String {
     out
 }
 
+/// Canonical ASCII non-newline character class emitted in TypeScript regexes
+/// for [`CharClass::AnyNonNewline`], matching `0x00..=0x7F` excluding `\n`
+/// (`0x0A`) and `\r` (`0x0D`).
+pub const TS_ASCII_NON_NEWLINE_CLASS: &str = "[\\x00-\\x09\\x0b\\x0c\\x0e-\\x7f]";
+
+#[cfg(feature = "std")]
 fn escape_js_regex_literal(pattern: &str) -> String {
     let mut out = String::with_capacity(pattern.len());
     let mut escaped = false;
+    let mut in_char_class = false;
     for ch in pattern.chars() {
         if escaped {
             out.push(ch);
@@ -2206,7 +2319,23 @@ fn escape_js_regex_literal(pattern: &str) -> String {
             escaped = true;
             continue;
         }
-        if ch == '/' {
+        if in_char_class {
+            if ch == ']' {
+                in_char_class = false;
+            }
+            if ch == '/' {
+                out.push_str("\\/");
+            } else {
+                out.push(ch);
+            }
+            continue;
+        }
+        if ch == '[' {
+            in_char_class = true;
+            out.push(ch);
+        } else if ch == '.' {
+            out.push_str(TS_ASCII_NON_NEWLINE_CLASS);
+        } else if ch == '/' {
             out.push_str("\\/");
         } else {
             out.push(ch);
@@ -2236,6 +2365,7 @@ fn to_screaming_snake_case(pascal: &str) -> String {
 // 3. Lean 4 equivalence certificate generator (0 sorry, 0 custom axiom)
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "std")]
 fn render_lean_certificate(contracts: &[ResolvedContract]) -> String {
     let mut out = String::new();
     out.push_str("-- Generated by kamacite-validate generate-domain-types\n");
@@ -2314,6 +2444,7 @@ fn render_lean_certificate(contracts: &[ResolvedContract]) -> String {
     out
 }
 
+#[cfg(feature = "std")]
 fn lean_seg_suffix(prefix: &str, seg_idx: usize, use_simple: bool) -> String {
     if use_simple {
         String::new()
@@ -2324,6 +2455,7 @@ fn lean_seg_suffix(prefix: &str, seg_idx: usize, use_simple: bool) -> String {
     }
 }
 
+#[cfg(feature = "std")]
 fn render_lean_segment_lemmas(
     out: &mut String,
     name: &str,
@@ -2407,6 +2539,7 @@ fn render_lean_segment_lemmas(
     }
 }
 
+#[cfg(feature = "std")]
 fn render_lean_length_guards_expr(guards: &[LengthGuard]) -> String {
     let clauses: Vec<String> = guards
         .iter()
@@ -2421,6 +2554,7 @@ fn render_lean_length_guards_expr(guards: &[LengthGuard]) -> String {
     clauses.join(" && ")
 }
 
+#[cfg(feature = "std")]
 fn render_lean_contract_cert(out: &mut String, contract: &ResolvedContract) {
     let name = &contract.type_name;
     let spec = &contract.spec;
@@ -2645,6 +2779,7 @@ fn render_lean_contract_cert(out: &mut String, contract: &ResolvedContract) {
     }
 }
 
+#[cfg(feature = "std")]
 struct LeanSegmentsRenderCtx<'a> {
     name: &'a str,
     side: &'a str,
@@ -2653,6 +2788,7 @@ struct LeanSegmentsRenderCtx<'a> {
     var_prefix: &'a str,
 }
 
+#[cfg(feature = "std")]
 fn render_lean_segments_expr(
     segments: &[RegexSegment],
     ctx: &LeanSegmentsRenderCtx<'_>,
@@ -2729,9 +2865,12 @@ fn render_lean_segments_expr(
     }
 }
 
+#[cfg(feature = "std")]
 fn render_lean_u8_predicate(class: &CharClass) -> String {
     match class {
-        CharClass::AnyNonNewline => "(b != (10 : UInt8) && b != (13 : UInt8))".to_string(),
+        CharClass::AnyNonNewline => {
+            "(b <= (127 : UInt8) && b != (10 : UInt8) && b != (13 : UInt8))".to_string()
+        }
         CharClass::Ranges(ranges) => {
             let clauses: Vec<String> = ranges
                 .iter()
@@ -2748,9 +2887,10 @@ fn render_lean_u8_predicate(class: &CharClass) -> String {
     }
 }
 
+#[cfg(feature = "std")]
 fn render_lean_nat_predicate(class: &CharClass) -> String {
     match class {
-        CharClass::AnyNonNewline => "(n != 10 && n != 13)".to_string(),
+        CharClass::AnyNonNewline => "(n <= 127 && n != 10 && n != 13)".to_string(),
         CharClass::Ranges(ranges) => {
             let clauses: Vec<String> = ranges
                 .iter()
@@ -2767,6 +2907,7 @@ fn render_lean_nat_predicate(class: &CharClass) -> String {
     }
 }
 
+#[cfg(feature = "std")]
 fn render_lean_len_expr(quantifier: &Quantifier) -> String {
     match quantifier {
         Quantifier::Exact(len) => format!("decide (n = {len})"),
@@ -2776,11 +2917,13 @@ fn render_lean_len_expr(quantifier: &Quantifier) -> String {
     }
 }
 
+#[cfg(feature = "std")]
 fn format_lean_byte_list(bytes: &[u8]) -> String {
     let items: Vec<String> = bytes.iter().map(|b| format!("({b} : UInt8)")).collect();
     format!("[{}]", items.join(", "))
 }
 
+#[cfg(feature = "std")]
 const fn segment_char_class(segment: &RegexSegment) -> Option<&CharClass> {
     match segment {
         RegexSegment::Literal(_) | RegexSegment::OptionalGroup(_) => None,
@@ -2790,6 +2933,7 @@ const fn segment_char_class(segment: &RegexSegment) -> Option<&CharClass> {
     }
 }
 
+#[cfg(feature = "std")]
 const fn segment_class_and_quantifier(segment: &RegexSegment) -> Option<(&CharClass, &Quantifier)> {
     match segment {
         RegexSegment::Literal(_) | RegexSegment::OptionalGroup(_) => None,
@@ -2802,46 +2946,484 @@ const fn segment_class_and_quantifier(segment: &RegexSegment) -> Option<(&CharCl
     }
 }
 
+// ---------------------------------------------------------------------------
+// 4. Structured record schema codegen (`#![no_std]` Rust + TypeScript)
+// ---------------------------------------------------------------------------
+
+/// Field type admitted in structured record schema codegen.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub enum RecordFieldType {
+    /// Validated domain newtype name (e.g. `Blake3Hex`, `SafeAbsolutePath`).
+    DomainType(String),
+    /// Plain string field (`String` / `string`).
+    String,
+    /// Boolean field (`bool` / `boolean`).
+    Bool,
+    /// Unsigned 64-bit integer (`u64` / `number`).
+    U64,
+    /// Signed 32-bit integer (`i32` / `number`).
+    I32,
+    /// Unsigned 8-bit integer (`u8` / `number`).
+    U8,
+    /// Optional field (`Option<T>` / `T | undefined`).
+    Optional(Box<RecordFieldType>),
+    /// Ordered list (`Vec<T>` / `readonly T[]`).
+    List(Box<RecordFieldType>),
+    /// Sorted string-keyed map (`BTreeMap<String, V>` / `Record<string, V>`).
+    StringMap(Box<RecordFieldType>),
+}
+
+/// Single field entry in a [`RecordSchemaSpec`].
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct RecordFieldSpec {
+    pub name: String,
+    pub field_type: RecordFieldType,
+    pub doc: Option<String>,
+}
+
+/// Structured record schema specification for `#![no_std]` Rust + TypeScript codegen.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct RecordSchemaSpec {
+    pub type_name: String,
+    pub schema_version: Option<String>,
+    pub doc: Option<String>,
+    pub fields: Vec<RecordFieldSpec>,
+}
+
+/// Deterministic Rust + TypeScript artifacts generated by [`generate_record_schema`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecordSchemaCodegenOutput {
+    pub type_name: String,
+    pub rust_source: String,
+    pub ts_source: String,
+}
+
+/// Generates a `#![no_std]` + `alloc` Rust struct with `#[serde(deny_unknown_fields)]`
+/// and a matching TypeScript `interface` + strict runtime validator (rejecting unknown
+/// fields and prototype-chain spoofing) from a [`RecordSchemaSpec`].
+pub fn generate_record_schema(
+    spec: &RecordSchemaSpec,
+) -> Result<RecordSchemaCodegenOutput, Vec<Diagnostic>> {
+    let mut diagnostics = Vec::new();
+    let type_name = match normalize_type_name(&spec.type_name) {
+        Ok(name) => name,
+        Err(diag) => {
+            diagnostics.push(diag);
+            String::new()
+        }
+    };
+    if !type_name.is_empty() && type_name != spec.type_name {
+        diagnostics.push(
+            Diagnostic::new(
+                DiagnosticCode::NonCanonicalInput,
+                REQUIREMENT_CODEGEN_NAME,
+                "vein.codegen.record.type_name",
+                "record schema type_name must already be canonical PascalCase",
+            )
+            .with_detail("type_name", spec.type_name.clone())
+            .with_detail("expected", type_name.clone()),
+        );
+    }
+    if spec.fields.is_empty() {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticCode::MissingInput,
+            REQUIREMENT_CODEGEN_INPUT,
+            "vein.codegen.record.fields",
+            "record schema must declare at least one field",
+        ));
+    }
+
+    let mut seen_fields: BTreeSet<String> = BTreeSet::new();
+    for field in &spec.fields {
+        if !is_valid_snake_field_name(&field.name) {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagnosticCode::NonCanonicalInput,
+                    REQUIREMENT_CODEGEN_NAME,
+                    "vein.codegen.record.field_name",
+                    "record field name must be a non-empty lowercase ASCII snake_case identifier",
+                )
+                .with_detail("field", field.name.clone()),
+            );
+        } else if !seen_fields.insert(field.name.clone()) {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagnosticCode::DuplicateArtifactIdentity,
+                    REQUIREMENT_CODEGEN_NAME,
+                    "vein.codegen.record.field_name",
+                    "duplicate field name in record schema",
+                )
+                .with_detail("field", field.name.clone()),
+            );
+        }
+        validate_record_field_type(&field.name, &field.field_type, &mut diagnostics);
+    }
+
+    if !diagnostics.is_empty() {
+        return Err(sort_dedup_diagnostics(diagnostics));
+    }
+
+    let rust_source = render_record_rust(spec);
+    let ts_source = render_record_typescript(spec);
+    Ok(RecordSchemaCodegenOutput {
+        type_name,
+        rust_source,
+        ts_source,
+    })
+}
+
+fn is_valid_snake_field_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return false;
+    }
+    !matches!(
+        name,
+        "type"
+            | "match"
+            | "fn"
+            | "let"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "mod"
+            | "pub"
+            | "use"
+            | "ref"
+            | "self"
+            | "super"
+            | "crate"
+            | "async"
+            | "await"
+            | "in"
+            | "for"
+            | "if"
+            | "else"
+            | "loop"
+            | "while"
+            | "return"
+            | "const"
+            | "static"
+            | "constructor"
+            | "prototype"
+            | "__proto__"
+    )
+}
+
+fn validate_record_field_type(
+    field_name: &str,
+    field_type: &RecordFieldType,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match field_type {
+        RecordFieldType::DomainType(name) => match normalize_type_name(name) {
+            Ok(normalized) => {
+                if normalized != *name {
+                    diagnostics.push(
+                        Diagnostic::new(
+                            DiagnosticCode::NonCanonicalInput,
+                            REQUIREMENT_CODEGEN_NAME,
+                            "vein.codegen.record.domain_type",
+                            "record DomainType field must already be canonical PascalCase",
+                        )
+                        .with_detail("field", field_name.to_string())
+                        .with_detail("domain_type", name.clone())
+                        .with_detail("expected", normalized),
+                    );
+                }
+            }
+            Err(diag) => {
+                diagnostics.push(diag.with_detail("field", field_name.to_string()));
+            }
+        },
+        RecordFieldType::Optional(inner)
+        | RecordFieldType::List(inner)
+        | RecordFieldType::StringMap(inner) => {
+            validate_record_field_type(field_name, inner, diagnostics);
+        }
+        RecordFieldType::String
+        | RecordFieldType::Bool
+        | RecordFieldType::U64
+        | RecordFieldType::I32
+        | RecordFieldType::U8 => {}
+    }
+}
+
+fn field_type_needs(field_type: &RecordFieldType) -> (bool, bool, bool) {
+    match field_type {
+        RecordFieldType::String => (true, false, false),
+        RecordFieldType::List(inner) => {
+            let (s, _, m) = field_type_needs(inner);
+            (s, true, m)
+        }
+        RecordFieldType::StringMap(inner) => {
+            let (_, v, _) = field_type_needs(inner);
+            (true, v, true)
+        }
+        RecordFieldType::Optional(inner) => field_type_needs(inner),
+        RecordFieldType::DomainType(_)
+        | RecordFieldType::Bool
+        | RecordFieldType::U64
+        | RecordFieldType::I32
+        | RecordFieldType::U8 => (false, false, false),
+    }
+}
+
+fn render_record_rust_type(field_type: &RecordFieldType) -> String {
+    match field_type {
+        RecordFieldType::DomainType(name) => name.clone(),
+        RecordFieldType::String => "String".to_string(),
+        RecordFieldType::Bool => "bool".to_string(),
+        RecordFieldType::U64 => "u64".to_string(),
+        RecordFieldType::I32 => "i32".to_string(),
+        RecordFieldType::U8 => "u8".to_string(),
+        RecordFieldType::Optional(inner) => format!("Option<{}>", render_record_rust_type(inner)),
+        RecordFieldType::List(inner) => format!("Vec<{}>", render_record_rust_type(inner)),
+        RecordFieldType::StringMap(inner) => {
+            format!("BTreeMap<String, {}>", render_record_rust_type(inner))
+        }
+    }
+}
+
+fn render_record_rust(spec: &RecordSchemaSpec) -> String {
+    let mut needs_string = false;
+    let mut needs_vec = false;
+    let mut needs_map = false;
+    for field in &spec.fields {
+        let (s, v, m) = field_type_needs(&field.field_type);
+        needs_string |= s;
+        needs_vec |= v;
+        needs_map |= m;
+    }
+
+    let mut out = String::new();
+    out.push_str("#![no_std]\n");
+    out.push_str("#![forbid(unsafe_code)]\n\n");
+    out.push_str("//! Generated structured record schema (`kamacite.domain-types-codegen.v1`).\n");
+    out.push_str("//! Do not edit by hand.\n\n");
+    out.push_str("extern crate alloc;\n\n");
+    if needs_map {
+        out.push_str("use alloc::collections::BTreeMap;\n");
+    }
+    if needs_string {
+        out.push_str("use alloc::string::String;\n");
+    }
+    if needs_vec {
+        out.push_str("use alloc::vec::Vec;\n");
+    }
+    if needs_map || needs_string || needs_vec {
+        out.push('\n');
+    }
+
+    if let Some(doc) = spec.doc.as_deref() {
+        push_rust_doc_comment(&mut out, "", doc);
+    }
+    out.push_str("#[derive(Clone, Debug, Eq, PartialEq)]\n");
+    out.push_str(
+        "#[cfg_attr(feature = \"serde\", derive(serde::Serialize, serde::Deserialize))]\n",
+    );
+    out.push_str("#[cfg_attr(feature = \"serde\", serde(deny_unknown_fields))]\n");
+    let _ = writeln!(out, "pub struct {} {{", spec.type_name);
+    for field in &spec.fields {
+        if let Some(doc) = field.doc.as_deref() {
+            push_rust_doc_comment(&mut out, "    ", doc);
+        }
+        if matches!(field.field_type, RecordFieldType::Optional(_)) {
+            out.push_str(
+                "    #[cfg_attr(feature = \"serde\", serde(default, skip_serializing_if = \"Option::is_none\"))]\n",
+            );
+        }
+        let rust_ty = render_record_rust_type(&field.field_type);
+        let _ = writeln!(out, "    pub {}: {rust_ty},", field.name);
+    }
+    out.push_str("}\n");
+
+    if let Some(schema_version) = spec.schema_version.as_deref() {
+        let lit = escape_rust_string(schema_version);
+        let _ = writeln!(out, "\nimpl {} {{", spec.type_name);
+        let _ = writeln!(out, "    pub const SCHEMA_VERSION: &'static str = {lit};");
+        out.push_str("}\n");
+    }
+
+    out
+}
+
+fn push_rust_doc_comment(out: &mut String, indent: &str, doc: &str) {
+    for line in doc.lines() {
+        if line.is_empty() {
+            let _ = writeln!(out, "{indent}///");
+        } else {
+            let _ = writeln!(out, "{indent}/// {line}");
+        }
+    }
+}
+
+fn render_record_ts_type(field_type: &RecordFieldType) -> String {
+    match field_type {
+        RecordFieldType::DomainType(name) => name.clone(),
+        RecordFieldType::String => "string".to_string(),
+        RecordFieldType::Bool => "boolean".to_string(),
+        RecordFieldType::U64 | RecordFieldType::I32 | RecordFieldType::U8 => "number".to_string(),
+        RecordFieldType::Optional(inner) => format!("{} | undefined", render_record_ts_type(inner)),
+        RecordFieldType::List(inner) => format!("readonly ({})[]", render_record_ts_type(inner)),
+        RecordFieldType::StringMap(inner) => {
+            format!("Record<string, {}>", render_record_ts_type(inner))
+        }
+    }
+}
+
+fn render_record_ts_check(expr: &str, field_type: &RecordFieldType) -> String {
+    match field_type {
+        RecordFieldType::DomainType(name) => {
+            format!("(typeof {expr} === \"string\" && is{name}({expr}))")
+        }
+        RecordFieldType::String => format!("typeof {expr} === \"string\""),
+        RecordFieldType::Bool => format!("typeof {expr} === \"boolean\""),
+        RecordFieldType::U8 => {
+            format!(
+                "(typeof {expr} === \"number\" && Number.isInteger({expr}) && {expr} >= 0 && {expr} <= 255)"
+            )
+        }
+        RecordFieldType::I32 => {
+            format!(
+                "(typeof {expr} === \"number\" && Number.isInteger({expr}) && {expr} >= -2147483648 && {expr} <= 2147483647)"
+            )
+        }
+        RecordFieldType::U64 => {
+            format!("(typeof {expr} === \"number\" && Number.isSafeInteger({expr}) && {expr} >= 0)")
+        }
+        RecordFieldType::Optional(inner) => {
+            format!(
+                "({expr} === undefined || {})",
+                render_record_ts_check(expr, inner)
+            )
+        }
+        RecordFieldType::List(inner) => {
+            format!(
+                "(Array.isArray({expr}) && {expr}.every((item) => {}))",
+                render_record_ts_check("item", inner)
+            )
+        }
+        RecordFieldType::StringMap(inner) => {
+            format!(
+                "(typeof {expr} === \"object\" && {expr} !== null && !Array.isArray({expr}) && Object.values({expr} as Record<string, unknown>).every((val) => {}))",
+                render_record_ts_check("val", inner)
+            )
+        }
+    }
+}
+
+fn render_record_typescript(spec: &RecordSchemaSpec) -> String {
+    let name = &spec.type_name;
+    let const_prefix = to_screaming_snake_case(name);
+    let mut out = String::new();
+    out.push_str("// Generated structured record schema (kamacite.domain-types-codegen.v1).\n");
+    out.push_str("// Do not edit by hand.\n\n");
+
+    if let Some(schema_version) = spec.schema_version.as_deref() {
+        let lit = escape_rust_string(schema_version);
+        let _ = writeln!(
+            out,
+            "export const {const_prefix}_SCHEMA_VERSION = {lit} as const;\n"
+        );
+    }
+
+    let _ = writeln!(out, "export interface {name} {{");
+    for field in &spec.fields {
+        match &field.field_type {
+            RecordFieldType::Optional(inner) => {
+                let ts_ty = render_record_ts_type(inner);
+                let _ = writeln!(out, "  readonly {}?: {ts_ty};", field.name);
+            }
+            other => {
+                let ts_ty = render_record_ts_type(other);
+                let _ = writeln!(out, "  readonly {}: {ts_ty};", field.name);
+            }
+        }
+    }
+    out.push_str("}\n\n");
+
+    let key_lits: Vec<String> = spec
+        .fields
+        .iter()
+        .map(|f| escape_rust_string(&f.name))
+        .collect();
+    let _ = writeln!(
+        out,
+        "const {const_prefix}_KNOWN_KEYS = new Set<string>([{}]);\n",
+        key_lits.join(", ")
+    );
+
+    let _ = writeln!(
+        out,
+        "export function is{name}(value: unknown): value is {name} {{"
+    );
+    out.push_str(
+        "  if (typeof value !== \"object\" || value === null || Array.isArray(value)) {\n",
+    );
+    out.push_str("    return false;\n");
+    out.push_str("  }\n");
+    out.push_str("  const obj = value as Record<string, unknown>;\n");
+    out.push_str("  for (const key of Object.keys(obj)) {\n");
+    let _ = writeln!(out, "    if (!{const_prefix}_KNOWN_KEYS.has(key)) {{");
+    out.push_str("      return false;\n");
+    out.push_str("    }\n");
+    out.push_str("  }\n");
+    for field in &spec.fields {
+        let key_lit = escape_rust_string(&field.name);
+        let expr = format!("obj[{key_lit}]");
+        let has_own = format!("Object.prototype.hasOwnProperty.call(obj, {key_lit})");
+        if field.name == "schema"
+            && let Some(_ver) = spec.schema_version.as_deref()
+        {
+            let _ = writeln!(
+                out,
+                "  if (!{has_own} || {expr} !== {const_prefix}_SCHEMA_VERSION) {{ return false; }}"
+            );
+            continue;
+        }
+        if let RecordFieldType::Optional(inner) = &field.field_type {
+            let inner_check = render_record_ts_check(&expr, inner);
+            let _ = writeln!(
+                out,
+                "  if ({has_own} && !({expr} === undefined || {inner_check})) {{ return false; }}"
+            );
+            continue;
+        }
+        let check = render_record_ts_check(&expr, &field.field_type);
+        let _ = writeln!(out, "  if (!{has_own} || !({check})) {{ return false; }}");
+    }
+    out.push_str("  return true;\n");
+    out.push_str("}\n\n");
+
+    let _ = writeln!(
+        out,
+        "export function parse{name}(value: unknown): {name} {{"
+    );
+    let _ = writeln!(out, "  if (!is{name}(value)) {{");
+    let _ = writeln!(
+        out,
+        "    throw new Error(\"invalid {name}: payload failed schema validation\");"
+    );
+    out.push_str("  }\n");
+    out.push_str("  return value;\n");
+    out.push_str("}\n");
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vein::audit::{
-        EvaluatedNickelContractFile, NickelContractBinding, VEIN_NICKEL_LANGUAGE,
-    };
-
-    fn sample_manifest(bindings: Vec<(&str, &str)>) -> Result<NickelContractsManifest, String> {
-        let source_envelope =
-            VeinSourceEnvelope::from_bytes("contracts.ncl", VEIN_NICKEL_LANGUAGE, b"{}\n")
-                .map_err(|error| error.to_string())?;
-        let manifest_bindings = bindings
-            .into_iter()
-            .map(|(name, pattern)| NickelContractBinding {
-                name: name.to_string(),
-                value_json: format!("\"{pattern}\""),
-                value_identity: compute_identity(
-                    IdentityDomain::CanonicalValue,
-                    pattern.as_bytes(),
-                ),
-                regex_patterns: vec![pattern.to_string()],
-            })
-            .collect();
-        Ok(NickelContractsManifest {
-            schema_version: VEIN_NICKEL_CONTRACTS_SCHEMA_VERSION.to_string(),
-            canonical_codec: PRESERVES_CANONICAL_CODEC.to_string(),
-            evaluator_id: "nickel-reference-cli:1.11.0".to_string(),
-            passed: true,
-            manifest_identity: compute_identity(IdentityDomain::Receipt, b"sample-manifest"),
-            preserves_bytes: Vec::new(),
-            files: vec![EvaluatedNickelContractFile {
-                source_envelope,
-                value_identity: Some(compute_identity(IdentityDomain::CanonicalValue, b"{}")),
-                evaluated_value: Some(serde_json::json!({})),
-                bindings: manifest_bindings,
-                error: None,
-            }],
-            non_claims: vec!["test".to_string()],
-        })
-    }
 
     #[test]
     fn parses_canonical_anchored_ascii_regex_families() -> Result<(), String> {
@@ -3036,6 +3618,257 @@ mod tests {
                 "expected unsupported regex `{unsupported}` to fail closed"
             );
         }
+    }
+
+    #[test]
+    fn generates_structured_record_schema_for_fleet_contracts() -> Result<(), String> {
+        let flake_replay = RecordSchemaSpec {
+            type_name: "FlakeReplayRecord".to_string(),
+            schema_version: Some("mantle.flake-replay.v1".to_string()),
+            doc: Some(
+                "Canonical Mantle flake-replay metadata bundle.\nSecond doc line must stay commented."
+                    .to_string(),
+            ),
+            fields: vec![
+                RecordFieldSpec {
+                    name: "schema".to_string(),
+                    field_type: RecordFieldType::String,
+                    doc: None,
+                },
+                RecordFieldSpec {
+                    name: "target".to_string(),
+                    field_type: RecordFieldType::String,
+                    doc: None,
+                },
+                RecordFieldSpec {
+                    name: "test_name".to_string(),
+                    field_type: RecordFieldType::Optional(Box::new(RecordFieldType::String)),
+                    doc: Some("Optional test name.\nLine two.".to_string()),
+                },
+                RecordFieldSpec {
+                    name: "bundle_blake3".to_string(),
+                    field_type: RecordFieldType::DomainType("Blake3Hex".to_string()),
+                    doc: Some("64-character lowercase BLAKE3 hex digest.".to_string()),
+                },
+                RecordFieldSpec {
+                    name: "replay_bundle_path".to_string(),
+                    field_type: RecordFieldType::String,
+                    doc: None,
+                },
+                RecordFieldSpec {
+                    name: "attempts".to_string(),
+                    field_type: RecordFieldType::U8,
+                    doc: None,
+                },
+                RecordFieldSpec {
+                    name: "flaked_then_passed".to_string(),
+                    field_type: RecordFieldType::Bool,
+                    doc: None,
+                },
+                RecordFieldSpec {
+                    name: "exit_code".to_string(),
+                    field_type: RecordFieldType::Optional(Box::new(RecordFieldType::I32)),
+                    doc: None,
+                },
+                RecordFieldSpec {
+                    name: "seed".to_string(),
+                    field_type: RecordFieldType::Optional(Box::new(RecordFieldType::U64)),
+                    doc: None,
+                },
+                RecordFieldSpec {
+                    name: "cockpit_index_key".to_string(),
+                    field_type: RecordFieldType::String,
+                    doc: None,
+                },
+            ],
+        };
+        let out = generate_record_schema(&flake_replay).map_err(|diags| format!("{diags:?}"))?;
+        assert!(out.rust_source.starts_with("#![no_std]\n"));
+        assert!(out.rust_source.contains("extern crate alloc;"));
+        assert!(out.rust_source.contains(
+            "/// Canonical Mantle flake-replay metadata bundle.\n/// Second doc line must stay commented.\n"
+        ));
+        assert!(
+            out.rust_source
+                .contains("    /// Optional test name.\n    /// Line two.\n")
+        );
+        assert!(
+            out.rust_source
+                .contains("#[cfg_attr(feature = \"serde\", serde(deny_unknown_fields))]")
+        );
+        assert!(out.rust_source.contains("pub struct FlakeReplayRecord {"));
+        assert!(out.rust_source.contains("pub bundle_blake3: Blake3Hex,"));
+        assert!(
+            out.rust_source
+                .contains("pub const SCHEMA_VERSION: &'static str = \"mantle.flake-replay.v1\";")
+        );
+        assert!(out.ts_source.contains(
+            "export const FLAKE_REPLAY_RECORD_SCHEMA_VERSION = \"mantle.flake-replay.v1\" as const;"
+        ));
+        assert!(
+            out.ts_source
+                .contains("export interface FlakeReplayRecord {")
+        );
+        assert!(out.ts_source.contains("readonly bundle_blake3: Blake3Hex;"));
+        assert!(
+            out.ts_source
+                .contains("if (!FLAKE_REPLAY_RECORD_KNOWN_KEYS.has(key))")
+        );
+        assert!(out.ts_source.contains(
+            "if (!Object.prototype.hasOwnProperty.call(obj, \"schema\") || obj[\"schema\"] !== FLAKE_REPLAY_RECORD_SCHEMA_VERSION)"
+        ));
+        assert!(out.ts_source.contains(
+            "if (!Object.prototype.hasOwnProperty.call(obj, \"bundle_blake3\") || !((typeof obj[\"bundle_blake3\"] === \"string\" && isBlake3Hex(obj[\"bundle_blake3\"]))))"
+        ));
+        assert!(out.ts_source.contains(
+            "if (Object.prototype.hasOwnProperty.call(obj, \"test_name\") && !(obj[\"test_name\"] === undefined || typeof obj[\"test_name\"] === \"string\"))"
+        ));
+
+        let pubkeys = RecordSchemaSpec {
+            type_name: "TrustedSourceGatePubkeysFile".to_string(),
+            schema_version: Some("onix.source-gate-pubkeys.v1".to_string()),
+            doc: None,
+            fields: vec![
+                RecordFieldSpec {
+                    name: "schema".to_string(),
+                    field_type: RecordFieldType::String,
+                    doc: None,
+                },
+                RecordFieldSpec {
+                    name: "pubkeys".to_string(),
+                    field_type: RecordFieldType::StringMap(Box::new(RecordFieldType::String)),
+                    doc: None,
+                },
+                RecordFieldSpec {
+                    name: "revoked_keys".to_string(),
+                    field_type: RecordFieldType::List(Box::new(RecordFieldType::String)),
+                    doc: None,
+                },
+            ],
+        };
+        let pubkeys_out = generate_record_schema(&pubkeys).map_err(|diags| format!("{diags:?}"))?;
+        assert!(
+            pubkeys_out
+                .rust_source
+                .contains("use alloc::collections::BTreeMap;")
+        );
+        assert!(
+            pubkeys_out
+                .rust_source
+                .contains("pub pubkeys: BTreeMap<String, String>,")
+        );
+        assert!(
+            pubkeys_out
+                .ts_source
+                .contains("readonly pubkeys: Record<string, string>;")
+        );
+
+        let bad = RecordSchemaSpec {
+            type_name: "BTreeMap".to_string(),
+            schema_version: None,
+            doc: None,
+            fields: vec![
+                RecordFieldSpec {
+                    name: "id".to_string(),
+                    field_type: RecordFieldType::DomainType("foo-bar".to_string()),
+                    doc: None,
+                },
+                RecordFieldSpec {
+                    name: "id".to_string(),
+                    field_type: RecordFieldType::DomainType("blake3_hex".to_string()),
+                    doc: None,
+                },
+                RecordFieldSpec {
+                    name: "constructor".to_string(),
+                    field_type: RecordFieldType::String,
+                    doc: None,
+                },
+                RecordFieldSpec {
+                    name: "prototype".to_string(),
+                    field_type: RecordFieldType::String,
+                    doc: None,
+                },
+                RecordFieldSpec {
+                    name: "__proto__".to_string(),
+                    field_type: RecordFieldType::String,
+                    doc: None,
+                },
+            ],
+        };
+        let Err(diags) = generate_record_schema(&bad) else {
+            return Err("expected invalid record schema to fail closed".to_string());
+        };
+        assert!(
+            diags.iter().any(|d| d.field == "vein.codegen.type_name"
+                && d.code == DiagnosticCode::NonCanonicalInput),
+            "expected reserved BTreeMap type_name diagnostic: {diags:?}"
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.field == "vein.codegen.record.domain_type"
+                    && d.details.get("domain_type").map(String::as_str) == Some("foo-bar")),
+            "expected non-PascalCase DomainType(foo-bar) diagnostic: {diags:?}"
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.field == "vein.codegen.record.domain_type"
+                    && d.details.get("domain_type").map(String::as_str) == Some("blake3_hex")),
+            "expected non-PascalCase DomainType(blake3_hex) diagnostic: {diags:?}"
+        );
+        for forbidden_field in ["constructor", "prototype", "__proto__"] {
+            assert!(
+                diags
+                    .iter()
+                    .any(|d| d.field == "vein.codegen.record.field_name"
+                        && d.details.get("field").map(String::as_str) == Some(forbidden_field)),
+                "expected forbidden field `{forbidden_field}` to be rejected: {diags:?}"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod std_tests {
+    use super::*;
+    use crate::vein::audit::{
+        EvaluatedNickelContractFile, NickelContractBinding, VEIN_NICKEL_LANGUAGE,
+    };
+
+    fn sample_manifest(bindings: Vec<(&str, &str)>) -> Result<NickelContractsManifest, String> {
+        let source_envelope =
+            VeinSourceEnvelope::from_bytes("contracts.ncl", VEIN_NICKEL_LANGUAGE, b"{}\n")
+                .map_err(|error| error.to_string())?;
+        let manifest_bindings = bindings
+            .into_iter()
+            .map(|(name, pattern)| NickelContractBinding {
+                name: name.to_string(),
+                value_json: format!("\"{pattern}\""),
+                value_identity: compute_identity(
+                    IdentityDomain::CanonicalValue,
+                    pattern.as_bytes(),
+                ),
+                regex_patterns: vec![pattern.to_string()],
+            })
+            .collect();
+        Ok(NickelContractsManifest {
+            schema_version: VEIN_NICKEL_CONTRACTS_SCHEMA_VERSION.to_string(),
+            canonical_codec: PRESERVES_CANONICAL_CODEC.to_string(),
+            evaluator_id: "nickel-reference-cli:1.11.0".to_string(),
+            passed: true,
+            manifest_identity: compute_identity(IdentityDomain::Receipt, b"sample-manifest"),
+            preserves_bytes: Vec::new(),
+            files: vec![EvaluatedNickelContractFile {
+                source_envelope,
+                value_identity: Some(compute_identity(IdentityDomain::CanonicalValue, b"{}")),
+                evaluated_value: Some(serde_json::json!({})),
+                bindings: manifest_bindings,
+                error: None,
+            }],
+            non_claims: vec!["test".to_string()],
+        })
     }
 
     #[test]
@@ -3388,6 +4221,124 @@ mod tests {
             assert!(
                 generate_domain_types(&bad_manifest).is_err(),
                 "expected unsupported structured predicate to fail closed"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn any_non_newline_aligns_rust_utf8_ts_utf16_and_lean_strictly_on_ascii() -> Result<(), String>
+    {
+        let manifest = sample_manifest(vec![("ShortLine", "^.{1,4}$")])?;
+        let output = generate_domain_types(&manifest).map_err(|diags| format!("{diags:?}"))?;
+
+        assert!(
+            output
+                .rust_source
+                .contains("b.is_ascii() && b != b'\\n' && b != b'\\r'"),
+            "Rust predicate must restrict AnyNonNewline to ASCII:\n{}",
+            output.rust_source
+        );
+        assert!(
+            output
+                .ts_source
+                .contains("const SHORT_LINE_RE = /^[\\x00-\\x09\\x0b\\x0c\\x0e-\\x7f]{1,4}$/;"),
+            "TS regex must emit ASCII non-newline class:\n{}",
+            output.ts_source
+        );
+        assert!(
+            output
+                .lean_source
+                .contains("(b <= (127 : UInt8) && b != (10 : UInt8) && b != (13 : UInt8))"),
+            "Lean UInt8 predicate must bound <= 127:\n{}",
+            output.lean_source
+        );
+        assert!(
+            output
+                .lean_source
+                .contains("(n <= 127 && n != 10 && n != 13)"),
+            "Lean Nat predicate must bound <= 127:\n{}",
+            output.lean_source
+        );
+
+        let spec =
+            parse_anchored_ascii_regex("ShortLine", "^.{1,4}$").map_err(|diag| diag.message)?;
+        let ts_accepts = |s: &str| {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            (1..=4).contains(&units.len())
+                && units
+                    .iter()
+                    .all(|&u| u <= 0x007F && u != 0x000A && u != 0x000D)
+        };
+        for rejected in ["", "é", "😀", "aé", "a😀", "hello", "a\nb", "a\rb"] {
+            assert!(!spec.matches(rejected), "Rust must reject {rejected:?}");
+            assert!(!ts_accepts(rejected), "TS must reject {rejected:?}");
+        }
+        for accepted in ["a", "abcd", "x y", "\t!~"] {
+            assert!(spec.matches(accepted), "Rust must accept {accepted:?}");
+            assert!(ts_accepts(accepted), "TS must accept {accepted:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_typescript_screaming_snake_constant_collisions() -> Result<(), String> {
+        let manifest = sample_manifest(vec![("foo_bar", "^[a-z]+$"), ("FOOBar", "^[0-9]+$")])?;
+        let Err(diagnostics) = generate_domain_types(&manifest) else {
+            return Err("expected foo_bar + FOOBar TS constant collision to fail".to_string());
+        };
+        assert!(
+            diagnostics.iter().any(|diag| {
+                diag.code == DiagnosticCode::DuplicateArtifactIdentity
+                    && diag.field == "vein.codegen.const_name"
+            }),
+            "expected DuplicateArtifactIdentity on vein.codegen.const_name, got: {diagnostics:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_reserved_rust_ts_and_lean_identifiers() -> Result<(), String> {
+        for reserved in [
+            "deref",
+            "try_from",
+            "as_ref",
+            "from",
+            "clone",
+            "eq",
+            "ord",
+            "hash",
+            "debug",
+            "display",
+            "vec",
+            "box",
+            "BTreeMap",
+            "copy",
+            "send",
+            "sync",
+            "symbol",
+            "array",
+            "record",
+            "map",
+            "set",
+            "function",
+            "type",
+            "prop",
+            "sort",
+            "byte_array",
+        ] {
+            let manifest = sample_manifest(vec![(reserved, "^[a-z]+$")])?;
+            let Err(diagnostics) = generate_domain_types(&manifest) else {
+                return Err(format!(
+                    "expected reserved identifier `{reserved}` to be rejected"
+                ));
+            };
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|diag| diag.code == DiagnosticCode::NonCanonicalInput
+                        && diag.field == "vein.codegen.type_name"),
+                "expected NonCanonicalInput for reserved `{reserved}`, got: {diagnostics:?}"
             );
         }
         Ok(())
