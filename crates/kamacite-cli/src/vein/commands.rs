@@ -12,9 +12,14 @@
 
 #[path = "nickel_hybrid.rs"]
 mod nickel_hybrid;
+#[path = "quantities.rs"]
+mod quantities;
 #[path = "receipts.rs"]
 mod receipts;
 
+pub use quantities::{
+    GenerateQuantitiesArgs, parse_generate_quantities_args, run_generate_quantities,
+};
 pub use receipts::{ProofCertArgs, parse_proof_cert_args, run_validate_proof_cert};
 
 use super::{
@@ -497,7 +502,7 @@ pub fn run_generate_domain_types(args: &GenerateDomainTypesArgs) -> CliResult<i3
     })
 }
 
-fn write_generated_file(path: &Path, bytes: &[u8], label: &str) -> CliResult<()> {
+pub(super) fn write_generated_file(path: &Path, bytes: &[u8], label: &str) -> CliResult<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {

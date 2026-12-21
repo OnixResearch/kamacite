@@ -211,6 +211,7 @@ enum Command {
     VerifyNickelEquivalence(vein_commands::NickelEquivalenceArgs),
     ExportNickelContracts(vein_commands::ExportNickelContractsArgs),
     GenerateDomainTypes(vein_commands::GenerateDomainTypesArgs),
+    GenerateQuantities(vein_commands::GenerateQuantitiesArgs),
     Help,
 }
 
@@ -972,6 +973,7 @@ fn run() -> CliResult<i32> {
         }
         Command::ExportNickelContracts(args) => vein_commands::run_export_nickel_contracts(&args),
         Command::GenerateDomainTypes(args) => vein_commands::run_generate_domain_types(&args),
+        Command::GenerateQuantities(args) => vein_commands::run_generate_quantities(&args),
         Command::Help => {
             print_help();
             Ok(EXIT_SUCCESS)
@@ -1008,6 +1010,8 @@ fn parse_command(args: Vec<String>) -> CliResult<Command> {
             .map(Command::ExportNickelContracts),
         "generate-domain-types" => vein_commands::parse_generate_domain_types_args(args_iter)
             .map(Command::GenerateDomainTypes),
+        "generate-quantities" => vein_commands::parse_generate_quantities_args(args_iter)
+            .map(Command::GenerateQuantities),
         "help" | "--help" | "-h" => Ok(Command::Help),
         unknown => Err(CliError(format!("unknown command: {unknown}"))),
     }
@@ -4168,7 +4172,8 @@ fn print_help() {
          kamacite-validate validate-vein-proof-cert (--input PATH | --cert PATH [--cert-logical-path PATH] --summary PATH --lean-version TEXT) [--compiler-lab-audit PATH] [--out PATH] [--preserves-out PATH]\n\
          kamacite-validate verify-nickel-equivalence --before PATH --after PATH [--output PATH] [--evaluator-command PATH]\n\
          kamacite-validate export-nickel-contracts --file PATH [--file PATH ...] [--out PATH] [--preserves-out PATH] [--evaluator-command PATH]\n\
-         kamacite-validate generate-domain-types --file PATH [--file PATH ...] --out-dir DIR [--emit-crate CRATE_NAME] [--receipt-out PATH] [--preserves-out PATH] [--evaluator-command PATH]"
+         kamacite-validate generate-domain-types --file PATH [--file PATH ...] --out-dir DIR [--emit-crate CRATE_NAME] [--receipt-out PATH] [--preserves-out PATH] [--evaluator-command PATH]\n\
+         kamacite-validate generate-quantities --input PATH [--rust-out PATH] [--ts-out PATH] [--lean-out PATH] [--receipt-out PATH] [--emit-crate DIR] [--crate-name NAME] [--json]"
     );
 }
 
