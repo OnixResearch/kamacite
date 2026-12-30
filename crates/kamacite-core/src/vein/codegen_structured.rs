@@ -721,8 +721,9 @@ fn format_hex_compact(width: BitmaskWidth, value: u64) -> String {
 
 #[cfg(feature = "std")]
 pub(super) use std_codegen::{
-    parse_structured_type_binding, render_lean_structured_cert, render_rust_structured_item,
-    render_ts_structured_item, structured_rust_import_needs, validate_bundle_record_references,
+    BundleTypeIndex, parse_structured_type_binding, render_lean_structured_cert,
+    render_rust_structured_item, render_ts_structured_item, structured_rust_import_needs,
+    validate_bundle_record_references,
 };
 
 #[cfg(feature = "std")]
@@ -1216,28 +1217,27 @@ mod std_codegen {
         Ok(())
     }
 
+    /// Index of declared types in a contract bundle used for record cross-reference checks.
+    pub struct BundleTypeIndex<'a> {
+        pub string_types: &'a BTreeSet<String>,
+        pub bitmask_types: &'a BTreeSet<String>,
+        pub enum_types: &'a BTreeSet<String>,
+        pub bounded_int_types: &'a BTreeSet<String>,
+        pub records: &'a BTreeMap<String, &'a RecordSchemaSpec>,
+    }
+
     /// Validates cross-references from records to declared string domain types,
     /// bitmasks, enums, bounded integers, and other records (including direct
     /// value-cycle detection).
-    pub fn validate_bundle_record_references(
-        string_types: &BTreeSet<String>,
-        bitmask_types: &BTreeSet<String>,
-        enum_types: &BTreeSet<String>,
-        bounded_int_types: &BTreeSet<String>,
-        records: &BTreeMap<String, &RecordSchemaSpec>,
-    ) -> Vec<Diagnostic> {
+    pub fn validate_bundle_record_references(index: &BundleTypeIndex<'_>) -> Vec<Diagnostic> {
         let mut diagnostics = Vec::new();
-        for (rec_name, rec) in records {
+        for (rec_name, rec) in index.records {
             for field in &rec.fields {
                 check_field_ref(
                     rec_name,
                     &field.name,
                     &field.field_type,
-                    string_types,
-                    bitmask_types,
-                    enum_types,
-                    bounded_int_types,
-                    records,
+                    index,
                     &mut diagnostics,
                 );
             }
@@ -1246,8 +1246,8 @@ mod std_codegen {
         // Detect direct value cycles across RecordRef fields (non-list/non-map).
         let mut visiting = BTreeSet::new();
         let mut visited = BTreeSet::new();
-        for rec_name in records.keys() {
-            if has_direct_record_cycle(rec_name, records, &mut visiting, &mut visited) {
+        for rec_name in index.records.keys() {
+            if has_direct_record_cycle(rec_name, index.records, &mut visiting, &mut visited) {
                 diagnostics.push(
                     Diagnostic::new(
                         DiagnosticCode::UnsupportedClaim,
@@ -1265,36 +1265,31 @@ mod std_codegen {
         diagnostics
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn check_field_ref(
         rec_name: &str,
         field_name: &str,
         field_type: &RecordFieldType,
-        string_types: &BTreeSet<String>,
-        bitmask_types: &BTreeSet<String>,
-        enum_types: &BTreeSet<String>,
-        bounded_int_types: &BTreeSet<String>,
-        records: &BTreeMap<String, &RecordSchemaSpec>,
+        index: &BundleTypeIndex<'_>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         match field_type {
             RecordFieldType::DomainType(target) => {
-                if !string_types.contains(target) {
+                if !index.string_types.contains(target) {
                     diagnostics.push(missing_ref_diag(rec_name, field_name, "domain", target));
                 }
             }
             RecordFieldType::BitmaskRef(target) => {
-                if !bitmask_types.contains(target) {
+                if !index.bitmask_types.contains(target) {
                     diagnostics.push(missing_ref_diag(rec_name, field_name, "bitmask", target));
                 }
             }
             RecordFieldType::EnumRef(target) => {
-                if !enum_types.contains(target) {
+                if !index.enum_types.contains(target) {
                     diagnostics.push(missing_ref_diag(rec_name, field_name, "enum", target));
                 }
             }
             RecordFieldType::BoundedIntRef(target) => {
-                if !bounded_int_types.contains(target) {
+                if !index.bounded_int_types.contains(target) {
                     diagnostics.push(missing_ref_diag(
                         rec_name,
                         field_name,
@@ -1304,24 +1299,14 @@ mod std_codegen {
                 }
             }
             RecordFieldType::RecordRef(target) => {
-                if !records.contains_key(target) {
+                if !index.records.contains_key(target) {
                     diagnostics.push(missing_ref_diag(rec_name, field_name, "record", target));
                 }
             }
             RecordFieldType::Optional(inner)
             | RecordFieldType::List(inner)
             | RecordFieldType::StringMap(inner) => {
-                check_field_ref(
-                    rec_name,
-                    field_name,
-                    inner,
-                    string_types,
-                    bitmask_types,
-                    enum_types,
-                    bounded_int_types,
-                    records,
-                    diagnostics,
-                );
+                check_field_ref(rec_name, field_name, inner, index, diagnostics);
             }
             RecordFieldType::String
             | RecordFieldType::Bool

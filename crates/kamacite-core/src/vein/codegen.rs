@@ -58,9 +58,9 @@ use core::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "std")]
 use structured::{
-    RustSerdeMode, StructuredTypeSpec, parse_structured_type_binding, render_lean_structured_cert,
-    render_rust_structured_item, render_ts_structured_item, structured_rust_import_needs,
-    validate_bundle_record_references,
+    BundleTypeIndex, RustSerdeMode, StructuredTypeSpec, parse_structured_type_binding,
+    render_lean_structured_cert, render_rust_structured_item, render_ts_structured_item,
+    structured_rust_import_needs, validate_bundle_record_references,
 };
 
 pub const DOMAIN_TYPES_CODEGEN_SCHEMA_VERSION: &str = "kamacite.domain-types-codegen.v1";
@@ -1759,13 +1759,13 @@ fn resolve_contracts(
                 }
             }
         }
-        diagnostics.extend(validate_bundle_record_references(
-            &string_types,
-            &bitmask_types,
-            &enum_types,
-            &bounded_int_types,
-            &records,
-        ));
+        diagnostics.extend(validate_bundle_record_references(&BundleTypeIndex {
+            string_types: &string_types,
+            bitmask_types: &bitmask_types,
+            enum_types: &enum_types,
+            bounded_int_types: &bounded_int_types,
+            records: &records,
+        }));
     }
 
     for required in required_types {
