@@ -16,11 +16,11 @@
 )]
 
 use kamacite_core::{
-    Blake3Hex, DOMAIN_TYPES_CODEGEN_SCHEMA_VERSION, DOMAIN_TYPES_CRATE_LEAN_FILE,
-    DOMAIN_TYPES_CRATE_LIB_FILE, DOMAIN_TYPES_CRATE_MANIFEST_FILE, DOMAIN_TYPES_CRATE_TS_FILE,
-    DOMAIN_TYPES_LEAN_FILE, DOMAIN_TYPES_RUST_FILE, DOMAIN_TYPES_TS_FILE, IdentityDomain,
-    VEIN_AUDIT_SCHEMA_VERSION, VEIN_BOUNDARY_ROLE, VEIN_LEAN_LANGUAGE,
-    VEIN_NICKEL_CONTRACTS_SCHEMA_VERSION, VEIN_PROOF_CERT_JSON_PROJECTION,
+    Blake3Hex, CANONICAL_FLEET_DOMAIN_TYPES, DOMAIN_TYPES_CODEGEN_SCHEMA_VERSION,
+    DOMAIN_TYPES_CRATE_LEAN_FILE, DOMAIN_TYPES_CRATE_LIB_FILE, DOMAIN_TYPES_CRATE_MANIFEST_FILE,
+    DOMAIN_TYPES_CRATE_TS_FILE, DOMAIN_TYPES_LEAN_FILE, DOMAIN_TYPES_RUST_FILE,
+    DOMAIN_TYPES_TS_FILE, IdentityDomain, VEIN_AUDIT_SCHEMA_VERSION, VEIN_BOUNDARY_ROLE,
+    VEIN_LEAN_LANGUAGE, VEIN_NICKEL_CONTRACTS_SCHEMA_VERSION, VEIN_PROOF_CERT_JSON_PROJECTION,
     VEIN_PROOF_CERT_SCHEMA_VERSION, VEIN_PROOF_CERT_VALENCE_SCHEMA_VERSION, VeinAuditInput,
     VeinExtractionArtifact, VeinProofCertInput, VeinSeamFinding, VeinSourceEnvelope,
     audit_lean_proof_source, compute_identity, default_vein_proof_cert_non_claims,
@@ -1820,6 +1820,415 @@ fn main() {
             output_text(&bad_run)
         );
         assert!(!bad_out_dir.exists());
+    }
+
+    Ok(())
+}
+
+#[test]
+fn generate_domain_types_canonical_fleet_schema_parity_compiles_proves_and_matches_committed_module()
+-> Result<(), Box<dyn std::error::Error>> {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("expected workspace root")?
+        .to_path_buf();
+    let fleet_schema = repo_root.join("schemas/fleet-domain-types.ncl");
+    assert!(
+        fleet_schema.is_file(),
+        "expected canonical fleet schema at {}",
+        fleet_schema.display()
+    );
+
+    let directory = TestDirectory::create("fleet-domain-types")?;
+    let out_a = directory.path.join("run-a");
+    let out_b = directory.path.join("run-b");
+    let receipt_a = directory.path.join("receipt-a.json");
+    let receipt_b = directory.path.join("receipt-b.json");
+    let preserves_a = directory.path.join("receipt-a.preserves");
+    let preserves_b = directory.path.join("receipt-b.preserves");
+
+    for (out_dir, receipt_out, preserves_out) in [
+        (&out_a, &receipt_a, &preserves_a),
+        (&out_b, &receipt_b, &preserves_b),
+    ] {
+        let output = run(
+            &repo_root,
+            &[
+                "vein",
+                "generate-domain-types",
+                "--file",
+                "schemas/fleet-domain-types.ncl",
+                "--out-dir",
+                &out_dir.to_string_lossy(),
+                "--require-fleet-types",
+                "--receipt-out",
+                &receipt_out.to_string_lossy(),
+                "--preserves-out",
+                &preserves_out.to_string_lossy(),
+            ],
+        )?;
+        assert!(output.status.success(), "{}", output_text(&output));
+    }
+
+    // Golden byte-for-byte reproducibility across isolated runs.
+    let rs_a = fs::read(out_a.join(DOMAIN_TYPES_RUST_FILE))?;
+    assert_eq!(rs_a, fs::read(out_b.join(DOMAIN_TYPES_RUST_FILE))?);
+    let ts_a = fs::read(out_a.join(DOMAIN_TYPES_TS_FILE))?;
+    assert_eq!(ts_a, fs::read(out_b.join(DOMAIN_TYPES_TS_FILE))?);
+    let lean_a = fs::read(out_a.join(DOMAIN_TYPES_LEAN_FILE))?;
+    assert_eq!(lean_a, fs::read(out_b.join(DOMAIN_TYPES_LEAN_FILE))?);
+    assert_eq!(fs::read(&receipt_a)?, fs::read(&receipt_b)?);
+    assert_eq!(fs::read(&preserves_a)?, fs::read(&preserves_b)?);
+
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(&receipt_a)?)?;
+    assert_eq!(report["passed"], true);
+    let schema_blake3 = report["receipt"]["schema_blake3"]
+        .as_str()
+        .ok_or("expected receipt.schema_blake3")?;
+    assert_eq!(schema_blake3.len(), 64);
+
+    let contracts = report["receipt"]["contracts"]
+        .as_array()
+        .ok_or("expected contracts array")?;
+    let generated_names: Vec<&str> = contracts
+        .iter()
+        .filter_map(|item| item["type_name"].as_str())
+        .collect();
+    for required in CANONICAL_FLEET_DOMAIN_TYPES {
+        assert!(
+            generated_names.contains(required),
+            "missing canonical fleet type `{required}` in {generated_names:?}"
+        );
+    }
+
+    // Verify identical embedded schema BLAKE3 across Rust, TypeScript, and Lean 4.
+    let rs_text = String::from_utf8(rs_a)?;
+    let ts_text = String::from_utf8(ts_a)?;
+    let lean_text = String::from_utf8(lean_a)?;
+    assert!(rs_text.contains(&format!(
+        "pub const SCHEMA_BLAKE3: &str = \"{schema_blake3}\";"
+    )));
+    assert!(ts_text.contains(&format!(
+        "export const SCHEMA_BLAKE3 = \"{schema_blake3}\" as const;"
+    )));
+    assert!(lean_text.contains(&format!(
+        "def SCHEMA_BLAKE3 : String := \"{schema_blake3}\""
+    )));
+
+    // Compile standalone domain_types.rs to rlib with -D warnings and execute runtime harness.
+    let rlib_path = directory.path.join("libfleet_domain_types.rlib");
+    let rustc_lib = Command::new("rustc")
+        .env("RUSTC_WRAPPER", "")
+        .args([
+            "--edition",
+            "2024",
+            "--crate-type",
+            "rlib",
+            "--crate-name",
+            "fleet_domain_types",
+            "-D",
+            "warnings",
+            "-o",
+        ])
+        .arg(&rlib_path)
+        .arg(out_a.join(DOMAIN_TYPES_RUST_FILE))
+        .output()?;
+    assert!(
+        rustc_lib.status.success(),
+        "real rustc failed on fleet domain_types.rs:\n{}",
+        output_text(&rustc_lib)
+    );
+
+    const FLEET_HARNESS_RS: &str = r#"
+use fleet_domain_types::{
+    Blake3Hex, FlakeReplayRecord, FleetTcbPins, MantleGcLease, MantleRemoteBuilders,
+    MantleSealPolicy, QuorumAuthPolicy, QuorumThreshold, RescueGuardPolicy, RisingTidePolicy,
+    RisingTideProvenanceClass, SymlinkClass,
+};
+
+fn main() {
+    let rescue = RescueGuardPolicy::from_bits(
+        RescueGuardPolicy::PROTECTED_RESCUE_ALLOWLIST | RescueGuardPolicy::REQUIRE_SIGNED_IMAGE,
+    ).unwrap();
+    assert!(rescue.contains(RescueGuardPolicy::PROTECTED_RESCUE_ALLOWLIST));
+    assert!(RescueGuardPolicy::from_bits(1u64 << 6).is_err());
+    assert!(RescueGuardPolicy::from_bits(1u64 << 63).is_err());
+
+    let seal = MantleSealPolicy::from_bits(MantleSealPolicy::REQUIRE_BLAKE3_DIGEST).unwrap();
+    assert!(MantleSealPolicy::from_bits(1u32 << 6).is_err());
+    assert!(MantleSealPolicy::from_bits(1u32 << 31).is_err());
+
+    let rt = RisingTidePolicy::from_bits(RisingTidePolicy::DENY_CLASS_SUBSTITUTION).unwrap();
+    assert!(rt.contains(RisingTidePolicy::DENY_CLASS_SUBSTITUTION));
+    assert!(RisingTidePolicy::from_bits(1u32 << 8).is_err());
+
+    let quorum = QuorumAuthPolicy::from_bits(QuorumAuthPolicy::REQUIRE_THRESHOLD_QUORUM).unwrap();
+    assert!(quorum.contains(QuorumAuthPolicy::REQUIRE_THRESHOLD_QUORUM));
+    assert!(QuorumAuthPolicy::from_bits(1u32 << 6).is_err());
+
+    assert_eq!(SymlinkClass::from_discriminant(3).unwrap(), SymlinkClass::ExternalSymlink);
+    assert!(SymlinkClass::from_discriminant(99).is_err());
+    assert_eq!(
+        RisingTideProvenanceClass::from_discriminant(4).unwrap(),
+        RisingTideProvenanceClass::CrossHostLive
+    );
+    assert_eq!(QuorumThreshold::new(4).unwrap().get(), 4);
+    assert!(QuorumThreshold::new(0).is_err());
+    assert!(QuorumThreshold::new(17).is_err());
+
+    let digest = Blake3Hex::new("0".repeat(64)).unwrap();
+    let _pins = FleetTcbPins {
+        schema: FleetTcbPins::SCHEMA_VERSION.to_string(),
+        bundle_blake3: digest.clone(),
+        meaning_closure_blake3: digest.clone(),
+        lms_root_pin: digest.clone(),
+        rescue_guard_policy: rescue,
+        mantle_seal_policy: seal,
+        non_claims: vec!["test".to_string()],
+    };
+    let _lease = MantleGcLease {
+        schema: MantleGcLease::SCHEMA_VERSION.to_string(),
+        lease_id: "l1".to_string(),
+        host: "h1".to_string(),
+        pinned_store_paths: vec!["/nix/store/x".to_string()],
+        created_at_ms: 1,
+        expires_at_ms: 2,
+    };
+    let _replay = FlakeReplayRecord {
+        replay_id: "r1".to_string(),
+        schema: FlakeReplayRecord::SCHEMA_VERSION.to_string(),
+        host: "h1".to_string(),
+        repo: "OnixResearch/aspen".to_string(),
+        rev: "abc".to_string(),
+        target: "test".to_string(),
+        bundle_blake3: digest.clone(),
+        iroh_blob_ticket: "blob123".to_string(),
+        fabric_time_ms: 9,
+        non_claims: vec!["test".to_string()],
+    };
+    let mut remote = MantleRemoteBuilders {
+        schema: MantleRemoteBuilders::SCHEMA_VERSION.to_string(),
+        host: "b1".to_string(),
+        supported_systems: vec!["x86_64-linux".to_string()],
+        max_jobs: 8,
+        speed_factor: 2,
+        mandatory_features: vec!["kvm".to_string()],
+        seal_policy: seal,
+        ssh_host_key_blake3: digest,
+        non_claims: vec!["test".to_string()],
+    };
+    assert!(remote.validate_bounds().is_ok());
+    remote.max_jobs = 2048;
+    assert!(remote.validate_bounds().is_err());
+}
+"#;
+    let harness_path = directory.path.join("fleet_harness.rs");
+    fs::write(&harness_path, FLEET_HARNESS_RS)?;
+    let harness_bin = directory.path.join("fleet_harness");
+    let rustc_bin = Command::new("rustc")
+        .env("RUSTC_WRAPPER", "")
+        .args(["--edition", "2024", "--extern"])
+        .arg(format!("fleet_domain_types={}", rlib_path.display()))
+        .arg("-o")
+        .arg(&harness_bin)
+        .arg(&harness_path)
+        .output()?;
+    assert!(
+        rustc_bin.status.success(),
+        "fleet harness compile failed:\n{}",
+        output_text(&rustc_bin)
+    );
+    let harness_run = Command::new(&harness_bin).output()?;
+    assert!(
+        harness_run.status.success(),
+        "fleet harness assertions failed:\n{}",
+        output_text(&harness_run)
+    );
+
+    // Audit & type-check generated DomainTypesEquiv.lean with real lean (0 sorry, 0 custom axiom).
+    let lean_audit = audit_lean_proof_source(&lean_text);
+    assert_eq!(lean_audit.sorry_count, 0);
+    assert_eq!(lean_audit.custom_axiom_count, 0);
+    assert!(lean_text.contains("theorem equiv_RescueGuardPolicy_valid"));
+    assert!(lean_text.contains("theorem RescueGuardPolicy_reserved_rejects"));
+    assert!(lean_text.contains("theorem equiv_MantleSealPolicy_valid"));
+    assert!(lean_text.contains("theorem MantleSealPolicy_reserved_rejects"));
+    assert!(lean_text.contains("theorem equiv_RisingTidePolicy_valid"));
+    assert!(lean_text.contains("theorem equiv_QuorumAuthPolicy_valid"));
+    assert!(lean_text.contains("theorem equiv_SymlinkClass_discriminant_valid"));
+    assert!(lean_text.contains("theorem equiv_QuorumThreshold_valid"));
+    if let Some(lean_bin) = resolve_lean_binary() {
+        let lean_out = Command::new(&lean_bin)
+            .arg(out_a.join(DOMAIN_TYPES_LEAN_FILE))
+            .output()?;
+        assert!(
+            lean_out.status.success(),
+            "real lean ({}) failed on fleet DomainTypesEquiv.lean:\n{}",
+            lean_bin.display(),
+            output_text(&lean_out)
+        );
+    }
+
+    // Regenerate module output with --emit-module and consumer schema pin, proving 0 drift against
+    // committed `crates/kamacite-core/src/vein/fleet_domain_types.rs`.
+    let mod_out = directory.path.join("module-out");
+    let mod_run = run(
+        &repo_root,
+        &[
+            "vein",
+            "generate-domain-types",
+            "--file",
+            "schemas/fleet-domain-types.ncl",
+            "--out-dir",
+            &mod_out.to_string_lossy(),
+            "--emit-module",
+            "--require-fleet-types",
+            "--expected-schema-blake3",
+            schema_blake3,
+        ],
+    )?;
+    assert!(mod_run.status.success(), "{}", output_text(&mod_run));
+    let committed =
+        fs::read(repo_root.join("crates/kamacite-core/src/vein/fleet_domain_types.rs"))?;
+    let regenerated = fs::read(mod_out.join(DOMAIN_TYPES_RUST_FILE))?;
+    assert_eq!(
+        committed, regenerated,
+        "crates/kamacite-core/src/vein/fleet_domain_types.rs drifted from schemas/fleet-domain-types.ncl"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn generate_domain_types_fleet_negative_controls_fail_closed_with_zero_partial_outputs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = TestDirectory::create("fleet-domain-types-neg")?;
+
+    let cases: &[(&str, &str, &[&str], &str)] = &[
+        (
+            "overlap.ncl",
+            r#"{
+              OverlapPolicy = {
+                __kamacite_type = "v1",
+                kind = "bitmask",
+                width = "u32",
+                flags = [
+                  { name = "FLAG_A", bit = 4 },
+                  { name = "FLAG_B", bit = 4 },
+                ],
+                reserved_zero_mask = "0xffffffef",
+              },
+            }"#,
+            &[],
+            "vein.codegen.bitmask.bit_overlap",
+        ),
+        (
+            "missing-reserved.ncl",
+            r#"{
+              UnmaskedPolicy = {
+                __kamacite_type = "v1",
+                kind = "bitmask",
+                width = "u32",
+                flags = [{ name = "FLAG_A", bit = 0 }],
+              },
+            }"#,
+            &[],
+            "vein.codegen.bitmask.reserved_zero_mask",
+        ),
+        (
+            "partial-reserved.ncl",
+            r#"{
+              PartialPolicy = {
+                __kamacite_type = "v1",
+                kind = "bitmask",
+                width = "u32",
+                flags = [{ name = "FLAG_A", bit = 0 }],
+                reserved_zero_mask = "0x0000fffe",
+              },
+            }"#,
+            &[],
+            "vein.codegen.bitmask.reserved_zero_mask",
+        ),
+        (
+            "missing-fleet-type.ncl",
+            r#"{
+              RescueGuardPolicy = {
+                __kamacite_type = "v1",
+                kind = "bitmask",
+                width = "u64",
+                flags = [{ name = "PROTECTED_RESCUE_ALLOWLIST", bit = 0 }],
+                reserved_zero_mask = "0xfffffffffffffffe",
+              },
+            }"#,
+            &["--require-fleet-types"],
+            "vein.codegen.required_type",
+        ),
+        (
+            "schema-drift.ncl",
+            r#"{
+              RescueGuardPolicy = {
+                __kamacite_type = "v1",
+                kind = "bitmask",
+                width = "u64",
+                flags = [{ name = "PROTECTED_RESCUE_ALLOWLIST", bit = 0 }],
+                reserved_zero_mask = "0xfffffffffffffffe",
+              },
+            }"#,
+            &[
+                "--expected-schema-blake3",
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            ],
+            "vein.codegen.schema_digest_drift",
+        ),
+    ];
+
+    for (filename, content, extra_args, expected_field) in cases {
+        directory.write(filename, content.as_bytes())?;
+        let out_dir = directory.path.join(format!("must-not-write-{filename}"));
+        let preserves = directory
+            .path
+            .join(format!("must-not-write-{filename}.preserves"));
+        let out_dir_str = out_dir.to_string_lossy().to_string();
+        let preserves_str = preserves.to_string_lossy().to_string();
+        let mut args = vec![
+            "vein",
+            "generate-domain-types",
+            "--file",
+            *filename,
+            "--out-dir",
+            out_dir_str.as_str(),
+            "--preserves-out",
+            preserves_str.as_str(),
+        ];
+        args.extend_from_slice(extra_args);
+
+        let result = run(&directory.path, &args)?;
+        assert!(
+            !result.status.success(),
+            "expected {filename} to fail closed: {}",
+            output_text(&result)
+        );
+        assert!(
+            !out_dir.exists(),
+            "expected zero partial output dir for {filename}"
+        );
+        assert!(
+            !preserves.exists(),
+            "expected zero partial preserves receipt for {filename}"
+        );
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+        assert_eq!(report["passed"], false);
+        assert!(report["receipt"].is_null());
+        let diagnostics = report["diagnostics"]
+            .as_array()
+            .ok_or("expected diagnostics array")?;
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d["field"].as_str() == Some(*expected_field)),
+            "expected diagnostic field `{expected_field}` for {filename}, got: {diagnostics:?}"
+        );
     }
 
     Ok(())

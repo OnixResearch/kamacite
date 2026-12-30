@@ -22,6 +22,16 @@
 //! Fails closed with structured diagnostics on unsupported regex constructs,
 //! invalid or colliding type names, or failed/incomplete Nickel contract manifests.
 
+#[path = "codegen_structured.rs"]
+mod structured;
+
+pub use structured::{
+    BitmaskEndianness, BitmaskFlagSpec, BitmaskWidth, BoundedIntSpec, BoundedIntWidth,
+    CANONICAL_FLEET_DOMAIN_TYPES, ClosedEnumSpec, EnumReprWidth, EnumVariantSpec,
+    PolicyBitmaskSpec, ValidatedBitmask, validate_bounded_int, validate_closed_enum,
+    validate_policy_bitmask,
+};
+
 use crate::diagnostic::{Diagnostic, DiagnosticCode};
 use crate::identity::{Blake3Hex, WireIdentity};
 #[cfg(feature = "std")]
@@ -46,6 +56,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "std")]
+use structured::{
+    RustSerdeMode, StructuredTypeSpec, parse_structured_type_binding, render_lean_structured_cert,
+    render_rust_structured_item, render_ts_structured_item, structured_rust_import_needs,
+    validate_bundle_record_references,
+};
 
 pub const DOMAIN_TYPES_CODEGEN_SCHEMA_VERSION: &str = "kamacite.domain-types-codegen.v1";
 pub const DOMAIN_TYPES_CODEGEN_ROOT_LABEL: &str = "kamacite-domain-types-codegen-v1";
@@ -60,8 +76,8 @@ pub const DOMAIN_TYPES_CRATE_TS_FILE: &str = "ts/domain_types.ts";
 pub const DOMAIN_TYPES_CRATE_LEAN_FILE: &str = "lean/DomainTypesEquiv.lean";
 
 pub const DOMAIN_TYPES_CODEGEN_NON_CLAIMS: &[&str] = &[
-    "Lean 4 equivalence covers only byte-predicate and modeled validator equality for the anchored ASCII regex slice",
-    "generated validators cover only the admitted anchored ASCII regex subset",
+    "Lean 4 equivalence covers only byte-predicate, policy bitmask, closed enum, and bounded-int validator equality for the admitted schema subset",
+    "generated validators cover only the admitted anchored ASCII regex and structured schema subset",
     "not Nickel evaluator correctness",
     "not downstream runtime soundness",
 ];
@@ -71,6 +87,10 @@ const REQUIREMENT_CODEGEN_REGEX: &str = "kamacite.vein_codegen.regex";
 const REQUIREMENT_CODEGEN_NAME: &str = "kamacite.vein_codegen.type_name";
 #[cfg(feature = "std")]
 const REQUIREMENT_CODEGEN_RECEIPT: &str = "kamacite.vein_codegen.receipt";
+#[cfg(feature = "std")]
+const REQUIREMENT_FLEET_SPINE_CODEGEN: &str = "kamacite.fleet_spine.domain_codegen";
+#[cfg(feature = "std")]
+const SCHEMA_BLAKE3_DOMAIN: &[u8] = b"kamacite.domain-types.schema.v1\0";
 
 const MAX_QUANTIFIER_BOUND: usize = 65_535;
 #[cfg(feature = "std")]
@@ -366,6 +386,14 @@ pub struct DomainTypesCodegenOptions {
     /// When `Some(crate_name)`, emits a workspace-ready `#![no_std]` Cargo crate
     /// (`Cargo.toml`, `src/lib.rs`, `ts/domain_types.ts`, `lean/DomainTypesEquiv.lean`).
     pub emit_crate: Option<String>,
+    /// When `true`, omits crate-root `#![no_std]` / `#![forbid(unsafe_code)]` / `extern crate alloc;`
+    /// headers and emits unconditional `serde::Serialize`/`serde::Deserialize` impls so the
+    /// generated Rust file can be included directly as a submodule inside a `#![no_std]` crate.
+    pub emit_module: bool,
+    /// Optional consumer pin for the canonical schema BLAKE3 digest; fails closed on drift.
+    pub expected_schema_blake3: Option<Blake3Hex>,
+    /// Optional required PascalCase domain type names; fails closed if any is omitted.
+    pub required_types: Vec<String>,
 }
 
 /// Deterministic record of a single generated domain type in the receipt.
@@ -396,6 +424,7 @@ pub struct DomainTypesCodegenReceipt {
     pub schema_version: String,
     pub canonical_codec: String,
     pub evaluator_id: String,
+    pub schema_blake3: Blake3Hex,
     pub manifest_identity: WireIdentity,
     pub source_envelopes: Vec<VeinSourceEnvelope>,
     pub contracts: Vec<GeneratedDomainTypeSpec>,
@@ -423,6 +452,7 @@ pub struct DomainTypesCodegenOutput {
 struct DomainTypesCodegenReceiptBody<'a> {
     schema_version: &'a str,
     evaluator_id: &'a str,
+    schema_blake3: &'a Blake3Hex,
     manifest_identity: &'a WireIdentity,
     source_envelopes: &'a [VeinSourceEnvelope],
     contracts: &'a [GeneratedDomainTypeSpec],
@@ -431,12 +461,29 @@ struct DomainTypesCodegenReceiptBody<'a> {
 }
 
 #[cfg(feature = "std")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ResolvedContractKind {
+    StringPredicate(DomainPredicateSpec),
+    Structured(StructuredTypeSpec),
+}
+
+#[cfg(feature = "std")]
+impl ResolvedContractKind {
+    fn display_pattern(&self) -> String {
+        match self {
+            Self::StringPredicate(spec) => spec.display_pattern.clone(),
+            Self::Structured(spec) => spec.display_pattern(),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
 #[derive(Clone, Debug)]
 struct ResolvedContract {
     type_name: String,
     binding_name: String,
     source_path: String,
-    spec: DomainPredicateSpec,
+    kind: ResolvedContractKind,
 }
 
 /// Parses an anchored ASCII regex pattern into an admitted deterministic
@@ -1042,9 +1089,70 @@ pub fn generate_domain_types(
     generate_domain_types_with_options(manifest, &DomainTypesCodegenOptions::default())
 }
 
+#[cfg(feature = "std")]
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct SchemaDigestEntry {
+    source_hex: String,
+    value_hex: String,
+    bindings: Vec<(String, String)>,
+}
+
+#[cfg(feature = "std")]
+fn compute_manifest_schema_blake3(manifest: &NickelContractsManifest) -> Blake3Hex {
+    let mut entries: Vec<SchemaDigestEntry> = manifest
+        .files
+        .iter()
+        .map(|file| {
+            let source_hex = file
+                .source_envelope
+                .source_identity
+                .hex
+                .as_str()
+                .to_string();
+            let value_hex = file
+                .value_identity
+                .as_ref()
+                .map(|id| id.hex.as_str().to_string())
+                .unwrap_or_default();
+            let mut bindings: Vec<(String, String)> = file
+                .bindings
+                .iter()
+                .map(|b| (b.name.clone(), b.value_identity.hex.as_str().to_string()))
+                .collect();
+            bindings.sort();
+            SchemaDigestEntry {
+                source_hex,
+                value_hex,
+                bindings,
+            }
+        })
+        .collect();
+    entries.sort();
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(SCHEMA_BLAKE3_DOMAIN);
+    for entry in entries {
+        hasher.update(entry.source_hex.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(entry.value_hex.as_bytes());
+        hasher.update(b"\0");
+        for (name, binding_hex) in entry.bindings {
+            hasher.update(name.as_bytes());
+            hasher.update(b"=");
+            hasher.update(binding_hex.as_bytes());
+            hasher.update(b"\0");
+        }
+        hasher.update(b"\n");
+    }
+    let hex = hasher.finalize().to_hex();
+    Blake3Hex::parse(hex.as_str()).unwrap_or_else(|_| Blake3Hex::from_bytes(b""))
+}
+
 /// Generates domain-type artifacts with explicit [`DomainTypesCodegenOptions`],
-/// supporting either standalone module emission or workspace-ready `#![no_std]`
-/// Cargo crate emission (`options.emit_crate = Some(crate_name)`).
+/// supporting standalone module emission, workspace-ready `#![no_std]` Cargo
+/// crate emission (`options.emit_crate = Some(crate_name)`), or submodule
+/// emission (`options.emit_module = true`), plus fail-closed required-type and
+/// schema-digest pin verification.
 #[cfg(feature = "std")]
 pub fn generate_domain_types_with_options(
     manifest: &NickelContractsManifest,
@@ -1075,6 +1183,14 @@ pub fn generate_domain_types_with_options(
             "Nickel contracts manifest contains no evaluated contract files",
         ));
     }
+    if options.emit_crate.is_some() && options.emit_module {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticCode::AmbiguousClaim,
+            REQUIREMENT_CODEGEN_INPUT,
+            "vein.codegen.options",
+            "`emit_crate` and `emit_module` are mutually exclusive",
+        ));
+    }
     let validated_crate_name = match options.emit_crate.as_deref() {
         Some(raw_name) => match validate_crate_name(raw_name) {
             Ok(name) => Some(name),
@@ -1089,12 +1205,43 @@ pub fn generate_domain_types_with_options(
         return Err(sort_dedup_diagnostics(diagnostics));
     }
 
-    let resolved = resolve_contracts(manifest)?;
-    let include_serde = validated_crate_name.is_some();
-    let cargo_toml = validated_crate_name.as_deref().map(render_cargo_toml);
-    let rust_source = render_rust_module(&resolved, include_serde);
-    let ts_source = render_typescript_module(&resolved);
-    let lean_source = render_lean_certificate(&resolved);
+    let schema_blake3 = compute_manifest_schema_blake3(manifest);
+    if let Some(expected) = options.expected_schema_blake3.as_ref()
+        && expected != &schema_blake3
+    {
+        return Err(vec![
+            Diagnostic::new(
+                DiagnosticCode::StaleIdentity,
+                REQUIREMENT_FLEET_SPINE_CODEGEN,
+                "vein.codegen.schema_digest_drift",
+                "input Nickel schema BLAKE3 digest does not match consumer pin",
+            )
+            .with_detail("expected_schema_blake3", expected.as_str().to_string())
+            .with_detail("actual_schema_blake3", schema_blake3.as_str().to_string()),
+        ]);
+    }
+
+    let resolved = resolve_contracts(manifest, &options.required_types)?;
+    let serde_mode = if options.emit_module {
+        RustSerdeMode::Unconditional
+    } else if validated_crate_name.is_some() {
+        RustSerdeMode::FeatureGated
+    } else {
+        RustSerdeMode::None
+    };
+    let has_records = resolved.iter().any(|c| {
+        matches!(
+            c.kind,
+            ResolvedContractKind::Structured(StructuredTypeSpec::Record(_))
+        )
+    });
+    let cargo_toml = validated_crate_name
+        .as_deref()
+        .map(|name| render_cargo_toml(name, has_records));
+    let rust_source =
+        render_rust_module(&resolved, &schema_blake3, serde_mode, options.emit_module);
+    let ts_source = render_typescript_module(&resolved, &schema_blake3);
+    let lean_source = render_lean_certificate(&resolved, &schema_blake3);
 
     let lean_audit = audit_lean_proof_source(&lean_source);
     if lean_audit.sorry_count != 0 || lean_audit.custom_axiom_count != 0 {
@@ -1119,7 +1266,7 @@ pub fn generate_domain_types_with_options(
             type_name: contract.type_name.clone(),
             binding_name: contract.binding_name.clone(),
             source_path: contract.source_path.clone(),
-            pattern: contract.spec.display_pattern.clone(),
+            pattern: contract.kind.display_pattern(),
         })
         .collect();
 
@@ -1165,6 +1312,7 @@ pub fn generate_domain_types_with_options(
     let body = DomainTypesCodegenReceiptBody {
         schema_version: DOMAIN_TYPES_CODEGEN_SCHEMA_VERSION,
         evaluator_id: &manifest.evaluator_id,
+        schema_blake3: &schema_blake3,
         manifest_identity: &manifest.manifest_identity,
         source_envelopes: &source_envelopes,
         contracts: &contracts,
@@ -1195,6 +1343,7 @@ pub fn generate_domain_types_with_options(
         schema_version: DOMAIN_TYPES_CODEGEN_SCHEMA_VERSION.to_string(),
         canonical_codec: PRESERVES_CANONICAL_CODEC.to_string(),
         evaluator_id: manifest.evaluator_id.clone(),
+        schema_blake3,
         manifest_identity: manifest.manifest_identity.clone(),
         source_envelopes,
         contracts,
@@ -1245,7 +1394,7 @@ fn validate_crate_name(raw_name: &str) -> Result<String, Diagnostic> {
 }
 
 #[cfg(feature = "std")]
-fn render_cargo_toml(crate_name: &str) -> String {
+fn render_cargo_toml(crate_name: &str, has_records: bool) -> String {
     let mut out = String::new();
     out.push_str("# Generated by kamacite-validate generate-domain-types\n");
     out.push_str("# (kamacite.domain-types-codegen.v1). Do not edit by hand.\n\n");
@@ -1258,9 +1407,15 @@ fn render_cargo_toml(crate_name: &str) -> String {
     out.push_str("default = []\n");
     out.push_str("serde = [\"dep:serde\"]\n\n");
     out.push_str("[dependencies]\n");
-    out.push_str(
-        "serde = { version = \"1\", default-features = false, features = [\"alloc\"], optional = true }\n",
-    );
+    if has_records {
+        out.push_str(
+            "serde = { version = \"1\", default-features = false, features = [\"alloc\", \"derive\"], optional = true }\n",
+        );
+    } else {
+        out.push_str(
+            "serde = { version = \"1\", default-features = false, features = [\"alloc\"], optional = true }\n",
+        );
+    }
     out
 }
 
@@ -1437,6 +1592,7 @@ fn format_display_pattern(
 #[cfg(feature = "std")]
 fn resolve_contracts(
     manifest: &NickelContractsManifest,
+    required_types: &[String],
 ) -> Result<Vec<ResolvedContract>, Vec<Diagnostic>> {
     let mut diagnostics = Vec::new();
     let mut by_type_name: BTreeMap<String, ResolvedContract> = BTreeMap::new();
@@ -1456,13 +1612,25 @@ fn resolve_contracts(
             continue;
         }
         for binding in &file.bindings {
-            let spec = if let Some(structured_result) = parse_structured_predicate_binding(
+            let kind = if let Some(structured_type_result) = parse_structured_type_binding(
+                &binding.name,
+                &file.source_envelope.path,
+                &binding.value_json,
+            ) {
+                match structured_type_result {
+                    Ok(structured_spec) => ResolvedContractKind::Structured(structured_spec),
+                    Err(mut type_diags) => {
+                        diagnostics.append(&mut type_diags);
+                        continue;
+                    }
+                }
+            } else if let Some(structured_result) = parse_structured_predicate_binding(
                 &binding.name,
                 &file.source_envelope.path,
                 &binding.value_json,
             ) {
                 match structured_result {
-                    Ok(spec) => spec,
+                    Ok(spec) => ResolvedContractKind::StringPredicate(spec),
                     Err(diagnostic) => {
                         diagnostics.push(diagnostic);
                         continue;
@@ -1489,13 +1657,13 @@ fn resolve_contracts(
                     continue;
                 };
                 match parse_anchored_ascii_regex(&binding.name, pattern) {
-                    Ok(regex_spec) => DomainPredicateSpec {
+                    Ok(regex_spec) => ResolvedContractKind::StringPredicate(DomainPredicateSpec {
                         display_pattern: regex_spec.raw_pattern.clone(),
                         nullable: false,
                         length_guards: Vec::new(),
                         match_any: vec![regex_spec],
                         negated_guards: Vec::new(),
-                    },
+                    }),
                     Err(diagnostic) => {
                         diagnostics.push(diagnostic);
                         continue;
@@ -1511,7 +1679,7 @@ fn resolve_contracts(
                 }
             };
             if let Some(existing) = by_type_name.get(&type_name) {
-                if existing.spec != spec {
+                if existing.kind != kind {
                     diagnostics.push(
                         Diagnostic::new(
                             DiagnosticCode::DuplicateArtifactIdentity,
@@ -1520,8 +1688,8 @@ fn resolve_contracts(
                             "conflicting domain-type definitions for the same normalized type name",
                         )
                         .with_detail("type_name", type_name)
-                        .with_detail("first_pattern", existing.spec.display_pattern.clone())
-                        .with_detail("second_pattern", spec.display_pattern),
+                        .with_detail("first_pattern", existing.kind.display_pattern())
+                        .with_detail("second_pattern", kind.display_pattern()),
                     );
                 }
                 continue;
@@ -1550,7 +1718,7 @@ fn resolve_contracts(
                     type_name,
                     binding_name: binding.name.clone(),
                     source_path: file.source_envelope.path.clone(),
-                    spec,
+                    kind,
                 },
             );
         }
@@ -1561,8 +1729,57 @@ fn resolve_contracts(
             DiagnosticCode::MissingInput,
             REQUIREMENT_CODEGEN_INPUT,
             "vein.codegen.contracts",
-            "no regex-backed domain-type contracts found in Nickel manifest",
+            "no domain-type contracts found in Nickel manifest",
         ));
+    }
+
+    // Validate cross-references across structured records.
+    if diagnostics.is_empty() {
+        let mut string_types = BTreeSet::new();
+        let mut bitmask_types = BTreeSet::new();
+        let mut enum_types = BTreeSet::new();
+        let mut bounded_int_types = BTreeSet::new();
+        let mut records: BTreeMap<String, &RecordSchemaSpec> = BTreeMap::new();
+        for (name, contract) in &by_type_name {
+            match &contract.kind {
+                ResolvedContractKind::StringPredicate(_) => {
+                    string_types.insert(name.clone());
+                }
+                ResolvedContractKind::Structured(StructuredTypeSpec::Bitmask(_)) => {
+                    bitmask_types.insert(name.clone());
+                }
+                ResolvedContractKind::Structured(StructuredTypeSpec::Enum(_)) => {
+                    enum_types.insert(name.clone());
+                }
+                ResolvedContractKind::Structured(StructuredTypeSpec::BoundedInt(_)) => {
+                    bounded_int_types.insert(name.clone());
+                }
+                ResolvedContractKind::Structured(StructuredTypeSpec::Record(rec)) => {
+                    records.insert(name.clone(), rec);
+                }
+            }
+        }
+        diagnostics.extend(validate_bundle_record_references(
+            &string_types,
+            &bitmask_types,
+            &enum_types,
+            &bounded_int_types,
+            &records,
+        ));
+    }
+
+    for required in required_types {
+        if !by_type_name.contains_key(required) {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagnosticCode::MissingInput,
+                    REQUIREMENT_FLEET_SPINE_CODEGEN,
+                    "vein.codegen.required_type",
+                    format!("required fleet domain type `{required}` is missing from Nickel contract bundle"),
+                )
+                .with_detail("required_type", required.clone()),
+            );
+        }
     }
 
     if !diagnostics.is_empty() {
@@ -1719,17 +1936,70 @@ fn sort_dedup_diagnostics(mut diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "std")]
-fn render_rust_module(contracts: &[ResolvedContract], include_serde: bool) -> String {
+fn render_rust_module(
+    contracts: &[ResolvedContract],
+    schema_blake3: &Blake3Hex,
+    serde_mode: RustSerdeMode,
+    emit_module: bool,
+) -> String {
+    let mut needs_string = false;
+    let mut needs_vec = false;
+    let mut needs_map = false;
+    let mut needs_deref = false;
+    for contract in contracts {
+        match &contract.kind {
+            ResolvedContractKind::StringPredicate(_) => {
+                needs_string = true;
+                needs_deref = true;
+            }
+            ResolvedContractKind::Structured(spec) => {
+                let (s, v, m) = structured_rust_import_needs(spec);
+                needs_string |= s;
+                needs_vec |= v;
+                needs_map |= m;
+            }
+        }
+    }
+
     let mut out = String::new();
-    out.push_str("#![no_std]\n");
-    out.push_str("#![forbid(unsafe_code)]\n\n");
+    if emit_module {
+        out.push_str("#![cfg_attr(\n");
+        out.push_str("    dylint_lib = \"octet\",\n");
+        out.push_str("    allow(\n");
+        out.push_str("        tigerstyle::assertion_density,\n");
+        out.push_str("        tigerstyle::excessive_file_length,\n");
+        out.push_str("        tigerstyle::function_length,\n");
+        out.push_str("        tigerstyle::non_trait_imports,\n");
+        out.push_str("        reason = \"Generated #![no_std] fleet domain types from canonical Nickel schema.\"\n");
+        out.push_str("    )\n");
+        out.push_str(")]\n\n");
+    } else {
+        out.push_str("#![no_std]\n");
+        out.push_str("#![forbid(unsafe_code)]\n\n");
+    }
     out.push_str("//! Generated by `kamacite-validate generate-domain-types`\n");
     out.push_str("//! (`kamacite.domain-types-codegen.v1`). Do not edit by hand.\n\n");
-    out.push_str("extern crate alloc;\n\n");
-    out.push_str("use alloc::string::String;\n");
+    if !emit_module {
+        out.push_str("extern crate alloc;\n\n");
+    }
+    if needs_map {
+        out.push_str("use alloc::collections::BTreeMap;\n");
+    }
+    if needs_string {
+        out.push_str("use alloc::string::String;\n");
+    }
+    if needs_vec {
+        out.push_str("use alloc::vec::Vec;\n");
+    }
     out.push_str("use core::fmt;\n");
-    out.push_str("use core::ops::Deref;\n\n");
-    out.push_str("/// Error returned when a candidate string violates a domain-type contract.\n");
+    if needs_deref {
+        out.push_str("use core::ops::Deref;\n");
+    }
+    out.push('\n');
+    let schema_lit = escape_rust_string(schema_blake3.as_str());
+    out.push_str("/// Canonical BLAKE3 digest of the input Nickel contract schema.\n");
+    let _ = writeln!(out, "pub const SCHEMA_BLAKE3: &str = {schema_lit};\n");
+    out.push_str("/// Error returned when a candidate value violates a domain-type contract.\n");
     out.push_str("#[derive(Clone, Debug, Eq, PartialEq)]\n");
     out.push_str("pub struct DomainTypeError {\n");
     out.push_str("    pub type_name: &'static str,\n");
@@ -1747,7 +2017,14 @@ fn render_rust_module(contracts: &[ResolvedContract], include_serde: bool) -> St
     out.push_str("impl core::error::Error for DomainTypeError {}\n");
 
     for contract in contracts {
-        render_rust_newtype(&mut out, contract, include_serde);
+        match &contract.kind {
+            ResolvedContractKind::StringPredicate(spec) => {
+                render_rust_newtype(&mut out, contract, spec, serde_mode);
+            }
+            ResolvedContractKind::Structured(spec) => {
+                render_rust_structured_item(&mut out, spec, serde_mode);
+            }
+        }
     }
     out
 }
@@ -1806,31 +2083,31 @@ fn render_rust_segment_byte_fns(
 }
 
 #[cfg(feature = "std")]
-fn render_rust_newtype(out: &mut String, contract: &ResolvedContract, include_serde: bool) {
+fn render_rust_newtype(
+    out: &mut String,
+    contract: &ResolvedContract,
+    spec: &DomainPredicateSpec,
+    serde_mode: RustSerdeMode,
+) {
     let name = &contract.type_name;
-    let pattern_lit = escape_rust_string(&contract.spec.display_pattern);
-    let single_alt_simple = contract.spec.match_any.len() == 1
-        && count_segment_char_classes(&contract.spec.match_any[0].segments) <= 1;
+    let pattern_lit = escape_rust_string(&spec.display_pattern);
+    let single_alt_simple =
+        spec.match_any.len() == 1 && count_segment_char_classes(&spec.match_any[0].segments) <= 1;
 
     let _ = write!(
         out,
         "\n/// Validated domain newtype for Nickel contract `{}` (`{}`).\n",
-        contract.binding_name, contract.spec.display_pattern
+        contract.binding_name, spec.display_pattern
     );
     out.push_str("#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]\n");
     let _ = writeln!(out, "pub struct {name}(String);\n");
     let _ = writeln!(out, "impl {name} {{");
     let _ = writeln!(out, "    pub const PATTERN: &'static str = {pattern_lit};");
 
-    if contract.spec.match_any.len() == 1 {
-        render_rust_segment_byte_fns(
-            out,
-            &contract.spec.match_any[0].segments,
-            "",
-            single_alt_simple,
-        );
+    if spec.match_any.len() == 1 {
+        render_rust_segment_byte_fns(out, &spec.match_any[0].segments, "", single_alt_simple);
     } else {
-        for (alt_idx, alt_spec) in contract.spec.match_any.iter().enumerate() {
+        for (alt_idx, alt_spec) in spec.match_any.iter().enumerate() {
             let prefix = format!("alt_{alt_idx}");
             render_rust_segment_byte_fns(out, &alt_spec.segments, &prefix, false);
             let _ = writeln!(out, "\n    fn is_valid_alt_{alt_idx}(s: &str) -> bool {{");
@@ -1841,7 +2118,7 @@ fn render_rust_newtype(out: &mut String, contract: &ResolvedContract, include_se
     }
 
     out.push_str("\n    pub fn is_valid(s: &str) -> bool {\n");
-    render_rust_is_valid_body(out, &contract.spec, single_alt_simple);
+    render_rust_is_valid_body(out, spec, single_alt_simple);
     out.push_str("    }\n\n");
 
     out.push_str("    pub fn new(s: impl Into<String>) -> Result<Self, DomainTypeError> {\n");
@@ -1856,7 +2133,7 @@ fn render_rust_newtype(out: &mut String, contract: &ResolvedContract, include_se
     out.push_str("        }\n");
     out.push_str("    }\n\n");
 
-    if contract.spec.nullable {
+    if spec.nullable {
         out.push_str(
             "    pub fn parse_optional(opt: Option<&str>) -> Result<Option<Self>, DomainTypeError> {\n",
         );
@@ -1920,8 +2197,11 @@ fn render_rust_newtype(out: &mut String, contract: &ResolvedContract, include_se
     out.push_str("    }\n");
     out.push_str("}\n");
 
-    if include_serde {
-        out.push_str("\n#[cfg(feature = \"serde\")]\n");
+    if serde_mode != RustSerdeMode::None {
+        out.push('\n');
+        if serde_mode == RustSerdeMode::FeatureGated {
+            out.push_str("#[cfg(feature = \"serde\")]\n");
+        }
         let _ = writeln!(out, "impl serde::Serialize for {name} {{");
         out.push_str("    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>\n");
         out.push_str("    where\n");
@@ -1931,7 +2211,9 @@ fn render_rust_newtype(out: &mut String, contract: &ResolvedContract, include_se
         out.push_str("    }\n");
         out.push_str("}\n\n");
 
-        out.push_str("#[cfg(feature = \"serde\")]\n");
+        if serde_mode == RustSerdeMode::FeatureGated {
+            out.push_str("#[cfg(feature = \"serde\")]\n");
+        }
         let _ = writeln!(out, "impl<'de> serde::Deserialize<'de> for {name} {{");
         out.push_str("    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>\n");
         out.push_str("    where\n");
@@ -2197,24 +2479,33 @@ fn escape_rust_string(value: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "std")]
-fn render_typescript_module(contracts: &[ResolvedContract]) -> String {
+fn render_typescript_module(contracts: &[ResolvedContract], schema_blake3: &Blake3Hex) -> String {
     let mut out = String::new();
     out.push_str(
         "// Generated by kamacite-validate generate-domain-types (kamacite.domain-types-codegen.v1).\n",
     );
-    out.push_str("// Do not edit by hand; regenerate from source Nickel contracts.\n");
+    out.push_str("// Do not edit by hand; regenerate from source Nickel contracts.\n\n");
+    let schema_lit = escape_rust_string(schema_blake3.as_str());
+    let _ = writeln!(out, "export const SCHEMA_BLAKE3 = {schema_lit} as const;");
 
     for contract in contracts {
+        let spec = match &contract.kind {
+            ResolvedContractKind::StringPredicate(spec) => spec,
+            ResolvedContractKind::Structured(structured_spec) => {
+                render_ts_structured_item(&mut out, structured_spec);
+                continue;
+            }
+        };
         let name = &contract.type_name;
         let const_prefix = to_screaming_snake_case(name);
-        let pattern_lit = escape_rust_string(&contract.spec.display_pattern);
+        let pattern_lit = escape_rust_string(&spec.display_pattern);
 
         let _ = writeln!(out);
         let _ = writeln!(
             out,
             "export type {name} = string & {{ readonly __brand: \"{name}\" }};"
         );
-        if contract.spec.nullable {
+        if spec.nullable {
             let _ = writeln!(out, "export type {name}Option = {name} | null;");
         }
         let _ = writeln!(
@@ -2223,7 +2514,7 @@ fn render_typescript_module(contracts: &[ResolvedContract]) -> String {
         );
 
         let mut checks: Vec<String> = Vec::new();
-        for guard in &contract.spec.length_guards {
+        for guard in &spec.length_guards {
             let op_js = match guard.op {
                 LengthOp::Gt => ">",
                 LengthOp::Ge => ">=",
@@ -2233,7 +2524,7 @@ fn render_typescript_module(contracts: &[ResolvedContract]) -> String {
             };
             checks.push(format!("s.length {op_js} {}", guard.value));
         }
-        for guard in &contract.spec.negated_guards {
+        for guard in &spec.negated_guards {
             match guard {
                 NegatedPathGuard::NoLeadingSlash => {
                     checks.push("!s.startsWith(\"/\")".to_string());
@@ -2243,13 +2534,13 @@ fn render_typescript_module(contracts: &[ResolvedContract]) -> String {
                 }
             }
         }
-        if contract.spec.match_any.len() == 1 {
-            let js_regex = escape_js_regex_literal(&contract.spec.match_any[0].raw_pattern);
+        if spec.match_any.len() == 1 {
+            let js_regex = escape_js_regex_literal(&spec.match_any[0].raw_pattern);
             let _ = writeln!(out, "const {const_prefix}_RE = /{js_regex}/;");
             checks.push(format!("{const_prefix}_RE.test(s)"));
-        } else if contract.spec.match_any.len() > 1 {
-            let mut alt_tests = Vec::with_capacity(contract.spec.match_any.len());
-            for (alt_idx, alt_spec) in contract.spec.match_any.iter().enumerate() {
+        } else if spec.match_any.len() > 1 {
+            let mut alt_tests = Vec::with_capacity(spec.match_any.len());
+            for (alt_idx, alt_spec) in spec.match_any.iter().enumerate() {
                 let js_regex = escape_js_regex_literal(&alt_spec.raw_pattern);
                 let _ = writeln!(out, "const {const_prefix}_ALT_{alt_idx}_RE = /{js_regex}/;");
                 alt_tests.push(format!("{const_prefix}_ALT_{alt_idx}_RE.test(s)"));
@@ -2276,7 +2567,7 @@ fn render_typescript_module(contracts: &[ResolvedContract]) -> String {
         out.push_str("  return s;\n");
         out.push_str("}\n");
 
-        if contract.spec.nullable {
+        if spec.nullable {
             let _ = writeln!(
                 out,
                 "export function is{name}Option(v: string | null): v is {name}Option {{"
@@ -2366,13 +2657,15 @@ fn to_screaming_snake_case(pascal: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "std")]
-fn render_lean_certificate(contracts: &[ResolvedContract]) -> String {
+fn render_lean_certificate(contracts: &[ResolvedContract], schema_blake3: &Blake3Hex) -> String {
     let mut out = String::new();
     out.push_str("-- Generated by kamacite-validate generate-domain-types\n");
     out.push_str("-- Schema: kamacite.domain-types-codegen.v1\n");
     out.push_str("-- Strict 3-axiom kernel compatibility: propext, Classical.choice, Quot.sound\n");
     out.push_str("-- Zero sorry, zero custom axiom.\n\n");
     out.push_str("namespace KamaciteDomainTypesEquiv\n\n");
+    let schema_lit = escape_rust_string(schema_blake3.as_str());
+    let _ = writeln!(out, "def SCHEMA_BLAKE3 : String := {schema_lit}\n");
     out.push_str("def listStripPrefix (pfx bytes : List UInt8) : Option (List UInt8) :=\n");
     out.push_str("  if pfx.length <= bytes.length && bytes.take pfx.length == pfx then\n");
     out.push_str("    some (bytes.drop pfx.length)\n");
@@ -2437,7 +2730,14 @@ fn render_lean_certificate(contracts: &[ResolvedContract]) -> String {
     );
 
     for contract in contracts {
-        render_lean_contract_cert(&mut out, contract);
+        match &contract.kind {
+            ResolvedContractKind::StringPredicate(spec) => {
+                render_lean_contract_cert(&mut out, contract, spec);
+            }
+            ResolvedContractKind::Structured(spec) => {
+                render_lean_structured_cert(&mut out, spec);
+            }
+        }
     }
 
     out.push_str("\nend KamaciteDomainTypesEquiv\n");
@@ -2555,9 +2855,12 @@ fn render_lean_length_guards_expr(guards: &[LengthGuard]) -> String {
 }
 
 #[cfg(feature = "std")]
-fn render_lean_contract_cert(out: &mut String, contract: &ResolvedContract) {
+fn render_lean_contract_cert(
+    out: &mut String,
+    contract: &ResolvedContract,
+    spec: &DomainPredicateSpec,
+) {
     let name = &contract.type_name;
-    let spec = &contract.spec;
     let _ = writeln!(
         out,
         "\n-- Contract `{}`: `{}`",
@@ -2953,18 +3256,38 @@ const fn segment_class_and_quantifier(segment: &RegexSegment) -> Option<(&CharCl
 /// Field type admitted in structured record schema codegen.
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum RecordFieldType {
-    /// Validated domain newtype name (e.g. `Blake3Hex`, `SafeAbsolutePath`).
+    /// Validated string domain newtype name (e.g. `Blake3Hex`, `SafeAbsolutePath`).
     DomainType(String),
+    /// Declared policy bitmask type name (e.g. `RescueGuardPolicy`, `MantleSealPolicy`).
+    BitmaskRef(String),
+    /// Declared closed enum type name (e.g. `SymlinkClass`, `RisingTideProvenanceClass`).
+    EnumRef(String),
+    /// Declared bounded integer type name (e.g. `QuorumThreshold`).
+    BoundedIntRef(String),
+    /// Declared nested structured record type name.
+    RecordRef(String),
     /// Plain string field (`String` / `string`).
     String,
     /// Boolean field (`bool` / `boolean`).
     Bool,
+    /// Unsigned 8-bit integer (`u8` / `number`).
+    U8,
+    /// Unsigned 16-bit integer (`u16` / `number`).
+    U16,
+    /// Unsigned 32-bit integer (`u32` / `number`).
+    U32,
     /// Unsigned 64-bit integer (`u64` / `number`).
     U64,
     /// Signed 32-bit integer (`i32` / `number`).
     I32,
-    /// Unsigned 8-bit integer (`u8` / `number`).
-    U8,
+    /// Inline bounded unsigned 8-bit integer (`min..=max`).
+    BoundedU8 { min: u8, max: u8 },
+    /// Inline bounded unsigned 16-bit integer (`min..=max`).
+    BoundedU16 { min: u16, max: u16 },
+    /// Inline bounded unsigned 32-bit integer (`min..=max`).
+    BoundedU32 { min: u32, max: u32 },
+    /// Inline bounded unsigned 64-bit integer (`min..=max`).
+    BoundedU64 { min: u64, max: u64 },
     /// Optional field (`Option<T>` / `T | undefined`).
     Optional(Box<RecordFieldType>),
     /// Ordered list (`Vec<T>` / `readonly T[]`).
@@ -3125,7 +3448,11 @@ fn validate_record_field_type(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     match field_type {
-        RecordFieldType::DomainType(name) => match normalize_type_name(name) {
+        RecordFieldType::DomainType(name)
+        | RecordFieldType::BitmaskRef(name)
+        | RecordFieldType::EnumRef(name)
+        | RecordFieldType::BoundedIntRef(name)
+        | RecordFieldType::RecordRef(name) => match normalize_type_name(name) {
             Ok(normalized) => {
                 if normalized != *name {
                     diagnostics.push(
@@ -3145,6 +3472,50 @@ fn validate_record_field_type(
                 diagnostics.push(diag.with_detail("field", field_name.to_string()));
             }
         },
+        RecordFieldType::BoundedU8 { min, max } if min > max => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagnosticCode::NonCanonicalInput,
+                    REQUIREMENT_CODEGEN_NAME,
+                    "vein.codegen.record.bounded_int",
+                    format!("bounded u8 field `{field_name}` min ({min}) must be <= max ({max})"),
+                )
+                .with_detail("field", field_name.to_string()),
+            );
+        }
+        RecordFieldType::BoundedU16 { min, max } if min > max => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagnosticCode::NonCanonicalInput,
+                    REQUIREMENT_CODEGEN_NAME,
+                    "vein.codegen.record.bounded_int",
+                    format!("bounded u16 field `{field_name}` min ({min}) must be <= max ({max})"),
+                )
+                .with_detail("field", field_name.to_string()),
+            );
+        }
+        RecordFieldType::BoundedU32 { min, max } if min > max => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagnosticCode::NonCanonicalInput,
+                    REQUIREMENT_CODEGEN_NAME,
+                    "vein.codegen.record.bounded_int",
+                    format!("bounded u32 field `{field_name}` min ({min}) must be <= max ({max})"),
+                )
+                .with_detail("field", field_name.to_string()),
+            );
+        }
+        RecordFieldType::BoundedU64 { min, max } if min > max => {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagnosticCode::NonCanonicalInput,
+                    REQUIREMENT_CODEGEN_NAME,
+                    "vein.codegen.record.bounded_int",
+                    format!("bounded u64 field `{field_name}` min ({min}) must be <= max ({max})"),
+                )
+                .with_detail("field", field_name.to_string()),
+            );
+        }
         RecordFieldType::Optional(inner)
         | RecordFieldType::List(inner)
         | RecordFieldType::StringMap(inner) => {
@@ -3152,9 +3523,15 @@ fn validate_record_field_type(
         }
         RecordFieldType::String
         | RecordFieldType::Bool
+        | RecordFieldType::U8
+        | RecordFieldType::U16
+        | RecordFieldType::U32
         | RecordFieldType::U64
         | RecordFieldType::I32
-        | RecordFieldType::U8 => {}
+        | RecordFieldType::BoundedU8 { .. }
+        | RecordFieldType::BoundedU16 { .. }
+        | RecordFieldType::BoundedU32 { .. }
+        | RecordFieldType::BoundedU64 { .. } => {}
     }
 }
 
@@ -3171,21 +3548,37 @@ fn field_type_needs(field_type: &RecordFieldType) -> (bool, bool, bool) {
         }
         RecordFieldType::Optional(inner) => field_type_needs(inner),
         RecordFieldType::DomainType(_)
+        | RecordFieldType::BitmaskRef(_)
+        | RecordFieldType::EnumRef(_)
+        | RecordFieldType::BoundedIntRef(_)
+        | RecordFieldType::RecordRef(_)
         | RecordFieldType::Bool
+        | RecordFieldType::U8
+        | RecordFieldType::U16
+        | RecordFieldType::U32
         | RecordFieldType::U64
         | RecordFieldType::I32
-        | RecordFieldType::U8 => (false, false, false),
+        | RecordFieldType::BoundedU8 { .. }
+        | RecordFieldType::BoundedU16 { .. }
+        | RecordFieldType::BoundedU32 { .. }
+        | RecordFieldType::BoundedU64 { .. } => (false, false, false),
     }
 }
 
 fn render_record_rust_type(field_type: &RecordFieldType) -> String {
     match field_type {
-        RecordFieldType::DomainType(name) => name.clone(),
+        RecordFieldType::DomainType(name)
+        | RecordFieldType::BitmaskRef(name)
+        | RecordFieldType::EnumRef(name)
+        | RecordFieldType::BoundedIntRef(name)
+        | RecordFieldType::RecordRef(name) => name.clone(),
         RecordFieldType::String => "String".to_string(),
         RecordFieldType::Bool => "bool".to_string(),
-        RecordFieldType::U64 => "u64".to_string(),
+        RecordFieldType::U8 | RecordFieldType::BoundedU8 { .. } => "u8".to_string(),
+        RecordFieldType::U16 | RecordFieldType::BoundedU16 { .. } => "u16".to_string(),
+        RecordFieldType::U32 | RecordFieldType::BoundedU32 { .. } => "u32".to_string(),
+        RecordFieldType::U64 | RecordFieldType::BoundedU64 { .. } => "u64".to_string(),
         RecordFieldType::I32 => "i32".to_string(),
-        RecordFieldType::U8 => "u8".to_string(),
         RecordFieldType::Optional(inner) => format!("Option<{}>", render_record_rust_type(inner)),
         RecordFieldType::List(inner) => format!("Vec<{}>", render_record_rust_type(inner)),
         RecordFieldType::StringMap(inner) => {
@@ -3269,10 +3662,22 @@ fn push_rust_doc_comment(out: &mut String, indent: &str, doc: &str) {
 
 fn render_record_ts_type(field_type: &RecordFieldType) -> String {
     match field_type {
-        RecordFieldType::DomainType(name) => name.clone(),
+        RecordFieldType::DomainType(name)
+        | RecordFieldType::BitmaskRef(name)
+        | RecordFieldType::EnumRef(name)
+        | RecordFieldType::BoundedIntRef(name)
+        | RecordFieldType::RecordRef(name) => name.clone(),
         RecordFieldType::String => "string".to_string(),
         RecordFieldType::Bool => "boolean".to_string(),
-        RecordFieldType::U64 | RecordFieldType::I32 | RecordFieldType::U8 => "number".to_string(),
+        RecordFieldType::U8
+        | RecordFieldType::U16
+        | RecordFieldType::U32
+        | RecordFieldType::U64
+        | RecordFieldType::I32
+        | RecordFieldType::BoundedU8 { .. }
+        | RecordFieldType::BoundedU16 { .. }
+        | RecordFieldType::BoundedU32 { .. }
+        | RecordFieldType::BoundedU64 { .. } => "number".to_string(),
         RecordFieldType::Optional(inner) => format!("{} | undefined", render_record_ts_type(inner)),
         RecordFieldType::List(inner) => format!("readonly ({})[]", render_record_ts_type(inner)),
         RecordFieldType::StringMap(inner) => {
@@ -3286,11 +3691,27 @@ fn render_record_ts_check(expr: &str, field_type: &RecordFieldType) -> String {
         RecordFieldType::DomainType(name) => {
             format!("(typeof {expr} === \"string\" && is{name}({expr}))")
         }
+        RecordFieldType::BitmaskRef(name)
+        | RecordFieldType::EnumRef(name)
+        | RecordFieldType::BoundedIntRef(name)
+        | RecordFieldType::RecordRef(name) => {
+            format!("is{name}({expr})")
+        }
         RecordFieldType::String => format!("typeof {expr} === \"string\""),
         RecordFieldType::Bool => format!("typeof {expr} === \"boolean\""),
         RecordFieldType::U8 => {
             format!(
                 "(typeof {expr} === \"number\" && Number.isInteger({expr}) && {expr} >= 0 && {expr} <= 255)"
+            )
+        }
+        RecordFieldType::U16 => {
+            format!(
+                "(typeof {expr} === \"number\" && Number.isInteger({expr}) && {expr} >= 0 && {expr} <= 65535)"
+            )
+        }
+        RecordFieldType::U32 => {
+            format!(
+                "(typeof {expr} === \"number\" && Number.isInteger({expr}) && {expr} >= 0 && {expr} <= 4294967295)"
             )
         }
         RecordFieldType::I32 => {
@@ -3300,6 +3721,26 @@ fn render_record_ts_check(expr: &str, field_type: &RecordFieldType) -> String {
         }
         RecordFieldType::U64 => {
             format!("(typeof {expr} === \"number\" && Number.isSafeInteger({expr}) && {expr} >= 0)")
+        }
+        RecordFieldType::BoundedU8 { min, max } => {
+            format!(
+                "(typeof {expr} === \"number\" && Number.isInteger({expr}) && {expr} >= {min} && {expr} <= {max})"
+            )
+        }
+        RecordFieldType::BoundedU16 { min, max } => {
+            format!(
+                "(typeof {expr} === \"number\" && Number.isInteger({expr}) && {expr} >= {min} && {expr} <= {max})"
+            )
+        }
+        RecordFieldType::BoundedU32 { min, max } => {
+            format!(
+                "(typeof {expr} === \"number\" && Number.isInteger({expr}) && {expr} >= {min} && {expr} <= {max})"
+            )
+        }
+        RecordFieldType::BoundedU64 { min, max } => {
+            format!(
+                "(typeof {expr} === \"number\" && Number.isSafeInteger({expr}) && {expr} >= {min} && {expr} <= {max})"
+            )
         }
         RecordFieldType::Optional(inner) => {
             format!(
@@ -3946,6 +4387,7 @@ mod std_tests {
         ])?;
         let options = DomainTypesCodegenOptions {
             emit_crate: Some("onix-domain-types".to_string()),
+            ..DomainTypesCodegenOptions::default()
         };
         let first = generate_domain_types_with_options(&manifest, &options)
             .map_err(|diags| format!("{diags:?}"))?;
@@ -3992,6 +4434,7 @@ mod std_tests {
         for bad_name in ["", "Upper", "123bad", "../escape", "bad name", "bad\"toml"] {
             let bad_opts = DomainTypesCodegenOptions {
                 emit_crate: Some(bad_name.to_string()),
+                ..DomainTypesCodegenOptions::default()
             };
             assert!(
                 generate_domain_types_with_options(&manifest, &bad_opts).is_err(),
@@ -4341,6 +4784,511 @@ mod std_tests {
                 "expected NonCanonicalInput for reserved `{reserved}`, got: {diagnostics:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn validates_policy_bitmasks_enums_and_bounded_ints_and_rejects_invalid_layouts()
+    -> Result<(), String> {
+        let valid_u32 = PolicyBitmaskSpec {
+            type_name: "SamplePolicy".to_string(),
+            width: BitmaskWidth::U32,
+            endianness: BitmaskEndianness::Little,
+            flags: vec![
+                BitmaskFlagSpec {
+                    name: "ALLOW_A".to_string(),
+                    bit: 0,
+                    doc: None,
+                },
+                BitmaskFlagSpec {
+                    name: "ALLOW_B".to_string(),
+                    bit: 4,
+                    doc: None,
+                },
+            ],
+            reserved_zero_mask: Some(0xffff_fffe ^ (1u64 << 4)),
+            doc: None,
+        };
+        let validated =
+            validate_policy_bitmask(&valid_u32).map_err(|diags| format!("{diags:?}"))?;
+        assert_eq!(validated.defined_mask, 0x0000_0011);
+        assert_eq!(validated.reserved_zero_mask, 0xffff_ffee);
+
+        // Overlapping bit position 4 fails closed.
+        let mut overlap = valid_u32.clone();
+        overlap.flags.push(BitmaskFlagSpec {
+            name: "COLLIDING_FLAG".to_string(),
+            bit: 4,
+            doc: None,
+        });
+        let Err(overlap_diags) = validate_policy_bitmask(&overlap) else {
+            return Err("expected overlapping bitmask bit 4 to fail closed".to_string());
+        };
+        assert!(
+            overlap_diags
+                .iter()
+                .any(|d| d.field == "vein.codegen.bitmask.bit_overlap"
+                    && d.code == DiagnosticCode::DuplicateArtifactIdentity),
+            "expected bit_overlap diagnostic, got: {overlap_diags:?}"
+        );
+
+        // Out-of-range bit shift (bit 32 on u32, bit 64 on u64) fails closed.
+        let mut oob_u32 = valid_u32.clone();
+        oob_u32.flags[1].bit = 32;
+        assert!(validate_policy_bitmask(&oob_u32).is_err());
+
+        let oob_u64 = PolicyBitmaskSpec {
+            type_name: "WidePolicy".to_string(),
+            width: BitmaskWidth::U64,
+            endianness: BitmaskEndianness::Little,
+            flags: vec![BitmaskFlagSpec {
+                name: "BAD_BIT".to_string(),
+                bit: 64,
+                doc: None,
+            }],
+            reserved_zero_mask: Some(u64::MAX),
+            doc: None,
+        };
+        assert!(validate_policy_bitmask(&oob_u64).is_err());
+
+        // Omitted reserved_zero_mask fails closed.
+        let mut omitted_reserved = valid_u32.clone();
+        omitted_reserved.reserved_zero_mask = None;
+        let Err(omitted_diags) = validate_policy_bitmask(&omitted_reserved) else {
+            return Err("expected omitted reserved_zero_mask to fail closed".to_string());
+        };
+        assert!(
+            omitted_diags
+                .iter()
+                .any(|d| d.field == "vein.codegen.bitmask.reserved_zero_mask"
+                    && d.code == DiagnosticCode::MissingInput),
+            "expected MissingInput for omitted reserved_zero_mask, got: {omitted_diags:?}"
+        );
+
+        // Unmasked upper unused bits fail closed.
+        let mut partial_reserved = valid_u32.clone();
+        partial_reserved.reserved_zero_mask = Some(0x0000_ffee);
+        let Err(partial_diags) = validate_policy_bitmask(&partial_reserved) else {
+            return Err("expected incomplete reserved_zero_mask to fail closed".to_string());
+        };
+        assert!(
+            partial_diags
+                .iter()
+                .any(|d| d.field == "vein.codegen.bitmask.reserved_zero_mask"
+                    && d.code == DiagnosticCode::NonCanonicalInput),
+            "expected NonCanonicalInput for incomplete reserved_zero_mask, got: {partial_diags:?}"
+        );
+
+        // reserved_zero_mask overlapping defined bit fails closed.
+        let mut overlapping_reserved = valid_u32;
+        overlapping_reserved.reserved_zero_mask = Some(0xffff_ffff);
+        assert!(validate_policy_bitmask(&overlapping_reserved).is_err());
+
+        // Closed enum duplicate discriminant & out-of-range discriminant fail closed.
+        let bad_enum = ClosedEnumSpec {
+            type_name: "BadEnum".to_string(),
+            repr_width: EnumReprWidth::U8,
+            variants: vec![
+                EnumVariantSpec {
+                    name: "Alpha".to_string(),
+                    wire_name: "alpha".to_string(),
+                    discriminant: 1,
+                    doc: None,
+                },
+                EnumVariantSpec {
+                    name: "Beta".to_string(),
+                    wire_name: "beta".to_string(),
+                    discriminant: 1,
+                    doc: None,
+                },
+                EnumVariantSpec {
+                    name: "Gamma".to_string(),
+                    wire_name: "gamma".to_string(),
+                    discriminant: 300,
+                    doc: None,
+                },
+            ],
+            doc: None,
+        };
+        assert!(validate_closed_enum(&bad_enum).is_err());
+
+        // Bounded integer inverted bounds & exceeding width max fail closed.
+        assert!(
+            validate_bounded_int(&BoundedIntSpec {
+                type_name: "Inverted".to_string(),
+                width: BoundedIntWidth::U8,
+                min: 10,
+                max: 5,
+                doc: None,
+            })
+            .is_err()
+        );
+        assert!(
+            validate_bounded_int(&BoundedIntSpec {
+                type_name: "TooWide".to_string(),
+                width: BoundedIntWidth::U8,
+                min: 0,
+                max: 256,
+                doc: None,
+            })
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn embeds_schema_blake3_and_rejects_missing_required_types_or_schema_drift()
+    -> Result<(), String> {
+        let source_envelope =
+            VeinSourceEnvelope::from_bytes("fleet.ncl", VEIN_NICKEL_LANGUAGE, b"{}\n")
+                .map_err(|error| error.to_string())?;
+        let make_binding = |name: &str, json: serde_json::Value| -> NickelContractBinding {
+            let value_json = json.to_string();
+            NickelContractBinding {
+                name: name.to_string(),
+                value_identity: compute_identity(
+                    IdentityDomain::CanonicalValue,
+                    value_json.as_bytes(),
+                ),
+                value_json,
+                regex_patterns: Vec::new(),
+            }
+        };
+
+        let manifest = NickelContractsManifest {
+            schema_version: VEIN_NICKEL_CONTRACTS_SCHEMA_VERSION.to_string(),
+            canonical_codec: PRESERVES_CANONICAL_CODEC.to_string(),
+            evaluator_id: "nickel-reference-cli:1.17.0".to_string(),
+            passed: true,
+            manifest_identity: compute_identity(IdentityDomain::Receipt, b"structured-test"),
+            preserves_bytes: Vec::new(),
+            files: vec![EvaluatedNickelContractFile {
+                source_envelope: source_envelope.clone(),
+                value_identity: Some(compute_identity(IdentityDomain::CanonicalValue, b"{}")),
+                evaluated_value: Some(serde_json::json!({})),
+                bindings: vec![
+                    NickelContractBinding {
+                        name: "Blake3Hex".to_string(),
+                        value_json: "\"^[0-9a-f]{64}$\"".to_string(),
+                        value_identity: compute_identity(
+                            IdentityDomain::CanonicalValue,
+                            b"^[0-9a-f]{64}$",
+                        ),
+                        regex_patterns: vec!["^[0-9a-f]{64}$".to_string()],
+                    },
+                    make_binding(
+                        "RescueGuardPolicy",
+                        serde_json::json!({
+                            "__kamacite_type": "v1",
+                            "kind": "bitmask",
+                            "width": "u64",
+                            "flags": [
+                                { "name": "PROTECTED_RESCUE_ALLOWLIST", "bit": 0 }
+                            ],
+                            "reserved_zero_mask": "0xfffffffffffffffe"
+                        }),
+                    ),
+                    make_binding(
+                        "SymlinkClass",
+                        serde_json::json!({
+                            "__kamacite_type": "v1",
+                            "kind": "enum",
+                            "repr": "u8",
+                            "variants": [
+                                { "name": "RegularFile", "wire_name": "regular_file", "discriminant": 0 }
+                            ]
+                        }),
+                    ),
+                    make_binding(
+                        "QuorumThreshold",
+                        serde_json::json!({
+                            "__kamacite_type": "v1",
+                            "kind": "bounded_int",
+                            "width": "u8",
+                            "min": 1,
+                            "max": 16
+                        }),
+                    ),
+                ],
+                error: None,
+            }],
+            non_claims: vec!["test".to_string()],
+        };
+
+        let first = generate_domain_types(&manifest).map_err(|diags| format!("{diags:?}"))?;
+        let second = generate_domain_types(&manifest).map_err(|diags| format!("{diags:?}"))?;
+        assert_eq!(first, second);
+        let schema_hex = first.receipt.schema_blake3.as_str();
+        assert!(first.rust_source.contains(&format!(
+            "pub const SCHEMA_BLAKE3: &str = \"{schema_hex}\";"
+        )));
+        assert!(first.ts_source.contains(&format!(
+            "export const SCHEMA_BLAKE3 = \"{schema_hex}\" as const;"
+        )));
+        assert!(
+            first
+                .lean_source
+                .contains(&format!("def SCHEMA_BLAKE3 : String := \"{schema_hex}\""))
+        );
+        assert!(
+            first
+                .lean_source
+                .contains("theorem equiv_RescueGuardPolicy_valid")
+        );
+        assert!(
+            first
+                .lean_source
+                .contains("theorem RescueGuardPolicy_reserved_rejects")
+        );
+        assert!(
+            first
+                .lean_source
+                .contains("theorem equiv_SymlinkClass_discriminant_valid")
+        );
+        assert!(
+            first
+                .lean_source
+                .contains("theorem equiv_QuorumThreshold_valid")
+        );
+
+        // Matching schema pin succeeds.
+        let pinned_opts = DomainTypesCodegenOptions {
+            expected_schema_blake3: Some(first.receipt.schema_blake3.clone()),
+            required_types: vec!["RescueGuardPolicy".to_string()],
+            ..DomainTypesCodegenOptions::default()
+        };
+        assert!(generate_domain_types_with_options(&manifest, &pinned_opts).is_ok());
+
+        // Mismatched schema pin fails closed with StaleIdentity.
+        let drifted_pin = Blake3Hex::parse("f".repeat(64)).map_err(|e| e.to_string())?;
+        let drift_opts = DomainTypesCodegenOptions {
+            expected_schema_blake3: Some(drifted_pin),
+            ..DomainTypesCodegenOptions::default()
+        };
+        let Err(drift_diags) = generate_domain_types_with_options(&manifest, &drift_opts) else {
+            return Err("expected schema digest drift to fail closed".to_string());
+        };
+        assert!(
+            drift_diags
+                .iter()
+                .any(|d| d.code == DiagnosticCode::StaleIdentity
+                    && d.field == "vein.codegen.schema_digest_drift"),
+            "expected schema_digest_drift diagnostic, got: {drift_diags:?}"
+        );
+
+        // Missing required fleet type fails closed.
+        let missing_opts = DomainTypesCodegenOptions {
+            required_types: CANONICAL_FLEET_DOMAIN_TYPES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            ..DomainTypesCodegenOptions::default()
+        };
+        let Err(missing_diags) = generate_domain_types_with_options(&manifest, &missing_opts)
+        else {
+            return Err("expected missing canonical fleet types to fail closed".to_string());
+        };
+        assert!(
+            missing_diags
+                .iter()
+                .any(|d| d.code == DiagnosticCode::MissingInput
+                    && d.field == "vein.codegen.required_type"),
+            "expected required_type diagnostic, got: {missing_diags:?}"
+        );
+
+        // Dangling record reference fails closed.
+        let dangling_manifest = NickelContractsManifest {
+            files: vec![EvaluatedNickelContractFile {
+                source_envelope,
+                value_identity: Some(compute_identity(IdentityDomain::CanonicalValue, b"{}")),
+                evaluated_value: Some(serde_json::json!({})),
+                bindings: vec![make_binding(
+                    "BrokenRecord",
+                    serde_json::json!({
+                        "__kamacite_type": "v1",
+                        "kind": "record",
+                        "fields": [
+                            { "name": "policy", "type": { "bitmask": "MissingPolicy" } }
+                        ]
+                    }),
+                )],
+                error: None,
+            }],
+            ..manifest
+        };
+        let Err(dangling_diags) = generate_domain_types(&dangling_manifest) else {
+            return Err("expected dangling bitmask ref to fail closed".to_string());
+        };
+        assert!(
+            dangling_diags
+                .iter()
+                .any(|d| d.field == "vein.codegen.record.reference"),
+            "expected record.reference diagnostic, got: {dangling_diags:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exported_nostd_fleet_domain_types_enforce_bitmasks_enums_bounds_and_serde()
+    -> Result<(), String> {
+        use crate::fleet_domain_types::{
+            Blake3Hex as FleetBlake3Hex, FlakeReplayRecord, FleetTcbPins, MantleGcLease,
+            MantleRemoteBuilders, MantleSealPolicy, QuorumAuthPolicy, QuorumThreshold,
+            RescueGuardPolicy, RisingTidePolicy, RisingTideProvenanceClass, SCHEMA_BLAKE3,
+            SourceGateTrust, SymlinkClass,
+        };
+
+        assert_eq!(SCHEMA_BLAKE3.len(), 64);
+
+        // Policy bitmasks: accept valid flags, reject every reserved bit fail-closed.
+        let rescue = RescueGuardPolicy::from_bits(
+            RescueGuardPolicy::PROTECTED_RESCUE_ALLOWLIST
+                | RescueGuardPolicy::DENY_SYMLINK_TRAVERSAL,
+        )
+        .map_err(|e| e.to_string())?;
+        assert!(rescue.contains(RescueGuardPolicy::PROTECTED_RESCUE_ALLOWLIST));
+        assert!(!rescue.contains(RescueGuardPolicy::AUDIT_ALL_OPERATIONS));
+        assert_eq!(
+            RescueGuardPolicy::from_wire_bytes(rescue.to_wire_bytes()).map_err(|e| e.to_string())?,
+            rescue
+        );
+        for reserved_bit in 6u32..64u32 {
+            assert!(
+                RescueGuardPolicy::from_bits(1u64 << reserved_bit).is_err(),
+                "expected RescueGuardPolicy reserved bit {reserved_bit} to fail closed"
+            );
+        }
+        assert!(serde_json::from_str::<RescueGuardPolicy>(&format!("{}", 1u64 << 6)).is_err());
+
+        let seal = MantleSealPolicy::from_bits(
+            MantleSealPolicy::REQUIRE_BLAKE3_DIGEST | MantleSealPolicy::REQUIRE_SIGNATURE_VERIFY,
+        )
+        .map_err(|e| e.to_string())?;
+        for reserved_bit in 6u32..32u32 {
+            assert!(MantleSealPolicy::from_bits(1u32 << reserved_bit).is_err());
+        }
+        assert!(serde_json::from_str::<MantleSealPolicy>(&format!("{}", 1u32 << 31)).is_err());
+
+        let rt = RisingTidePolicy::from_bits(
+            RisingTidePolicy::REQUIRE_LOOPBACK_UNIT | RisingTidePolicy::DENY_CLASS_SUBSTITUTION,
+        )
+        .map_err(|e| e.to_string())?;
+        assert!(rt.contains(RisingTidePolicy::DENY_CLASS_SUBSTITUTION));
+        assert!(RisingTidePolicy::from_bits(1u32 << 8).is_err());
+
+        let quorum = QuorumAuthPolicy::from_bits(
+            QuorumAuthPolicy::REQUIRE_THRESHOLD_QUORUM
+                | QuorumAuthPolicy::REQUIRE_DISTINCT_CUSTODY_DOMAINS,
+        )
+        .map_err(|e| e.to_string())?;
+        assert!(quorum.contains(QuorumAuthPolicy::REQUIRE_THRESHOLD_QUORUM));
+        assert!(QuorumAuthPolicy::from_bits(1u32 << 6).is_err());
+
+        // Closed enums and bounded int.
+        assert_eq!(
+            SymlinkClass::from_discriminant(4).map_err(|e| e.to_string())?,
+            SymlinkClass::DanglingSymlink
+        );
+        assert!(SymlinkClass::from_discriminant(5).is_err());
+        assert_eq!(
+            RisingTideProvenanceClass::parse_str("cross_host_live").map_err(|e| e.to_string())?,
+            RisingTideProvenanceClass::CrossHostLive
+        );
+        assert!(RisingTideProvenanceClass::parse_str("forged").is_err());
+
+        assert_eq!(QuorumThreshold::new(2).map_err(|e| e.to_string())?.get(), 2);
+        assert!(QuorumThreshold::new(0).is_err());
+        assert!(QuorumThreshold::new(17).is_err());
+
+        // All 5 structured fleet records round-trip via serde and deny unknown fields.
+        let digest = FleetBlake3Hex::new("a".repeat(64)).map_err(|e| e.to_string())?;
+        let tcb = FleetTcbPins {
+            schema: FleetTcbPins::SCHEMA_VERSION.to_string(),
+            bundle_blake3: digest.clone(),
+            meaning_closure_blake3: digest.clone(),
+            lms_root_pin: digest.clone(),
+            rescue_guard_policy: rescue,
+            mantle_seal_policy: seal,
+            non_claims: vec!["schema structure only".to_string()],
+        };
+        let tcb_json = serde_json::to_string(&tcb).map_err(|e| e.to_string())?;
+        assert_eq!(
+            serde_json::from_str::<FleetTcbPins>(&tcb_json).map_err(|e| e.to_string())?,
+            tcb
+        );
+
+        let sgt = SourceGateTrust {
+            schema: SourceGateTrust::SCHEMA_VERSION.to_string(),
+            host: "builder-01".to_string(),
+            molten_bin_path: "/run/current-system/sw/bin/molten".to_string(),
+            molten_bin_blake3: digest.clone(),
+            fleet_tcb_ca_dir: "/etc/onix/tcb-ca".to_string(),
+            fleet_tcb_pins_blake3: digest.clone(),
+            claimed_signer_pubkey_hex: digest.clone(),
+            quorum_auth_policy: quorum,
+            non_claims: vec!["not signature verification".to_string()],
+        };
+        let sgt_json = serde_json::to_string(&sgt).map_err(|e| e.to_string())?;
+        assert_eq!(
+            serde_json::from_str::<SourceGateTrust>(&sgt_json).map_err(|e| e.to_string())?,
+            sgt
+        );
+
+        let lease = MantleGcLease {
+            schema: MantleGcLease::SCHEMA_VERSION.to_string(),
+            lease_id: "lease-01".to_string(),
+            host: "builder-01".to_string(),
+            pinned_store_paths: vec!["/nix/store/abc".to_string()],
+            created_at_ms: 1000,
+            expires_at_ms: 2000,
+        };
+        let lease_json = serde_json::to_string(&lease).map_err(|e| e.to_string())?;
+        assert_eq!(
+            serde_json::from_str::<MantleGcLease>(&lease_json).map_err(|e| e.to_string())?,
+            lease
+        );
+        assert!(
+            serde_json::from_str::<MantleGcLease>(
+                r#"{"schema":"aspen.mantle.gc-lease.v1","lease_id":"l","host":"h","pinned_store_paths":[],"created_at_ms":1,"expires_at_ms":2,"extra":true}"#
+            )
+            .is_err()
+        );
+
+        let replay = FlakeReplayRecord {
+            replay_id: "replay-01".to_string(),
+            schema: FlakeReplayRecord::SCHEMA_VERSION.to_string(),
+            host: "builder-01".to_string(),
+            repo: "OnixResearch/aspen".to_string(),
+            rev: "deadbeef".to_string(),
+            target: "cargo-test".to_string(),
+            bundle_blake3: digest.clone(),
+            iroh_blob_ticket: "blobaaaa".to_string(),
+            fabric_time_ms: 42,
+            non_claims: vec!["not flake root cause".to_string()],
+        };
+        let replay_json = serde_json::to_string(&replay).map_err(|e| e.to_string())?;
+        assert_eq!(
+            serde_json::from_str::<FlakeReplayRecord>(&replay_json).map_err(|e| e.to_string())?,
+            replay
+        );
+
+        let mut builder = MantleRemoteBuilders {
+            schema: MantleRemoteBuilders::SCHEMA_VERSION.to_string(),
+            host: "builder-01".to_string(),
+            supported_systems: vec!["x86_64-linux".to_string()],
+            max_jobs: 16,
+            speed_factor: 10,
+            mandatory_features: vec!["kvm".to_string()],
+            seal_policy: seal,
+            ssh_host_key_blake3: digest,
+            non_claims: vec!["not builder liveness".to_string()],
+        };
+        assert!(builder.validate_bounds().is_ok());
+        builder.max_jobs = 0;
+        assert!(builder.validate_bounds().is_err());
+        builder.max_jobs = 16;
+        builder.speed_factor = 1001;
+        assert!(builder.validate_bounds().is_err());
         Ok(())
     }
 }

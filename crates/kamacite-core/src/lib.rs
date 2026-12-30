@@ -79,6 +79,7 @@ mod valence_export;
 pub mod vein;
 #[cfg(feature = "std")]
 pub use vein::envelope as vein_envelope;
+pub use vein::fleet_domain_types;
 #[cfg(feature = "std")]
 #[path = "wasm/component.rs"]
 mod wasm_component;
@@ -333,13 +334,17 @@ pub use vein::audit::{
     vein_proof_cert_json_projection,
 };
 pub use vein::codegen::{
-    AnchoredRegexSpec, CharClass, DOMAIN_TYPES_CODEGEN_NON_CLAIMS, DOMAIN_TYPES_CODEGEN_ROOT_LABEL,
+    AnchoredRegexSpec, BitmaskEndianness, BitmaskFlagSpec, BitmaskWidth, BoundedIntSpec,
+    BoundedIntWidth, CANONICAL_FLEET_DOMAIN_TYPES, CharClass, ClosedEnumSpec,
+    DOMAIN_TYPES_CODEGEN_NON_CLAIMS, DOMAIN_TYPES_CODEGEN_ROOT_LABEL,
     DOMAIN_TYPES_CODEGEN_SCHEMA_VERSION, DOMAIN_TYPES_CRATE_LEAN_FILE, DOMAIN_TYPES_CRATE_LIB_FILE,
     DOMAIN_TYPES_CRATE_MANIFEST_FILE, DOMAIN_TYPES_CRATE_TS_FILE, DOMAIN_TYPES_LEAN_FILE,
     DOMAIN_TYPES_RUST_FILE, DOMAIN_TYPES_TS_FILE, DomainPredicateSpec, DomainTypesCodegenOptions,
-    GeneratedArtifactDigest, GeneratedDomainTypeSpec, LengthGuard, LengthOp, NegatedPathGuard,
-    Quantifier, RecordFieldSpec, RecordFieldType, RecordSchemaCodegenOutput, RecordSchemaSpec,
-    RegexSegment, TS_ASCII_NON_NEWLINE_CLASS, generate_record_schema, parse_anchored_ascii_regex,
+    EnumReprWidth, EnumVariantSpec, GeneratedArtifactDigest, GeneratedDomainTypeSpec, LengthGuard,
+    LengthOp, NegatedPathGuard, PolicyBitmaskSpec, Quantifier, RecordFieldSpec, RecordFieldType,
+    RecordSchemaCodegenOutput, RecordSchemaSpec, RegexSegment, TS_ASCII_NON_NEWLINE_CLASS,
+    ValidatedBitmask, generate_record_schema, parse_anchored_ascii_regex, validate_bounded_int,
+    validate_closed_enum, validate_policy_bitmask,
 };
 #[cfg(feature = "std")]
 pub use vein::codegen::{

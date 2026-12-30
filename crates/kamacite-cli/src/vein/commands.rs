@@ -33,10 +33,11 @@ use kamacite_cli::nickel_sandbox::{
     validate_enforcement_command_paths,
 };
 use kamacite_core::{
-    DOMAIN_TYPES_CRATE_LEAN_FILE, DOMAIN_TYPES_CRATE_LIB_FILE, DOMAIN_TYPES_CRATE_MANIFEST_FILE,
-    DOMAIN_TYPES_CRATE_TS_FILE, DOMAIN_TYPES_LEAN_FILE, DOMAIN_TYPES_RUST_FILE,
-    DOMAIN_TYPES_TS_FILE, Diagnostic, DomainTypesCodegenOptions, DomainTypesCodegenReceipt,
-    IdentityDomain, NICKEL_SANDBOX_SOURCE_PATH, NickelContractFileInput, NickelEquivalenceInput,
+    Blake3Hex, CANONICAL_FLEET_DOMAIN_TYPES, DOMAIN_TYPES_CRATE_LEAN_FILE,
+    DOMAIN_TYPES_CRATE_LIB_FILE, DOMAIN_TYPES_CRATE_MANIFEST_FILE, DOMAIN_TYPES_CRATE_TS_FILE,
+    DOMAIN_TYPES_LEAN_FILE, DOMAIN_TYPES_RUST_FILE, DOMAIN_TYPES_TS_FILE, Diagnostic,
+    DomainTypesCodegenOptions, DomainTypesCodegenReceipt, IdentityDomain,
+    NICKEL_SANDBOX_SOURCE_PATH, NickelContractFileInput, NickelEquivalenceInput,
     NickelSandboxOutcome, NickelSandboxProfile, PRESERVES_CANONICAL_CODEC, ProjectionIdentity,
     SourceIdentity, VEIN_NICKEL_LANGUAGE, VeinAuditInput, VeinAuditValidation, VeinSourceEnvelope,
     build_nickel_contracts_manifest, compute_identity, generate_domain_types_with_options,
@@ -82,6 +83,9 @@ pub struct GenerateDomainTypesArgs {
     files: Vec<PathBuf>,
     out_dir: PathBuf,
     emit_crate: Option<String>,
+    emit_module: bool,
+    expected_schema_blake3: Option<Blake3Hex>,
+    required_types: Vec<String>,
     evaluator_command: Option<PathBuf>,
     receipt_output: Option<PathBuf>,
     preserves_output: Option<PathBuf>,
@@ -207,6 +211,9 @@ pub fn parse_generate_domain_types_args(
     let mut files = Vec::new();
     let mut out_dir = None;
     let mut emit_crate = None;
+    let mut emit_module = false;
+    let mut expected_schema_blake3 = None;
+    let mut required_types = Vec::new();
     let mut evaluator_command = None;
     let mut receipt_output = None;
     let mut preserves_output = None;
@@ -215,6 +222,28 @@ pub fn parse_generate_domain_types_args(
             "--file" => files.push(next_path(&mut args, "--file")?),
             "--out-dir" => out_dir = Some(next_path(&mut args, "--out-dir")?),
             "--emit-crate" => emit_crate = Some(next_value(&mut args, "--emit-crate")?),
+            "--emit-module" => emit_module = true,
+            "--require-fleet-types" => {
+                for fleet_type in CANONICAL_FLEET_DOMAIN_TYPES {
+                    let name = (*fleet_type).to_string();
+                    if !required_types.contains(&name) {
+                        required_types.push(name);
+                    }
+                }
+            }
+            "--require-type" => {
+                let name = next_value(&mut args, "--require-type")?;
+                if !required_types.contains(&name) {
+                    required_types.push(name);
+                }
+            }
+            "--expected-schema-blake3" => {
+                let raw = next_value(&mut args, "--expected-schema-blake3")?;
+                let parsed = Blake3Hex::parse(&raw).map_err(|error| {
+                    CliError(format!("invalid --expected-schema-blake3 value: {error}"))
+                })?;
+                expected_schema_blake3 = Some(parsed);
+            }
             "--evaluator-command" => {
                 evaluator_command = Some(next_path(&mut args, "--evaluator-command")?);
             }
@@ -242,6 +271,9 @@ pub fn parse_generate_domain_types_args(
         files,
         out_dir,
         emit_crate,
+        emit_module,
+        expected_schema_blake3,
+        required_types,
         evaluator_command,
         receipt_output,
         preserves_output,
@@ -424,6 +456,9 @@ pub fn run_generate_domain_types(args: &GenerateDomainTypesArgs) -> CliResult<i3
 
     let options = DomainTypesCodegenOptions {
         emit_crate: args.emit_crate.clone(),
+        emit_module: args.emit_module,
+        expected_schema_blake3: args.expected_schema_blake3.clone(),
+        required_types: args.required_types.clone(),
     };
     let report = match generate_domain_types_with_options(&manifest, &options) {
         Ok(output) => {

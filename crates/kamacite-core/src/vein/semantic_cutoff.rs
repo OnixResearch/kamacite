@@ -753,8 +753,8 @@ pub fn evaluate_semantic_cutoff_cert(
     };
 
     let non_claims = canonical_non_claims(&input.non_claims);
-    let vermilion_obligation_count = u64::try_from(input.vermilion_obligations.len())
-        .map_err(|_| {
+    let vermilion_obligation_count =
+        u64::try_from(input.vermilion_obligations.len()).map_err(|_| {
             Diagnostic::new(
                 DiagnosticCode::ResourceLimitExceeded,
                 REQUIREMENT_CUTOFF_VERMILION,
@@ -1239,7 +1239,8 @@ fn validate_rewrite_trace_sem(
         .iter()
         .map(Blake3Hex::as_str)
         .collect();
-    if recipe.transform == RecipeTransformKind::PeepholeRewriteTrace && recipe.rule_hashes.is_empty()
+    if recipe.transform == RecipeTransformKind::PeepholeRewriteTrace
+        && recipe.rule_hashes.is_empty()
     {
         failure_codes.insert(E_RECIPE_UNPROVED_RULE.to_string());
         diagnostics.push(
@@ -1753,8 +1754,12 @@ mod tests {
     #[test]
     fn alpha_rename_cutoff_hit_emits_pass_and_reuses_mantle_cas() -> Result<(), String> {
         let input = alpha_cutoff_input().map_err(|d| d.message)?;
-        let cert = admit_semantic_cutoff_cert(&input)
-            .map_err(|rej| format!("valid alpha cutoff cert must be admitted: {:?}", rej.cert.failure_codes))?;
+        let cert = admit_semantic_cutoff_cert(&input).map_err(|rej| {
+            format!(
+                "valid alpha cutoff cert must be admitted: {:?}",
+                rej.cert.failure_codes
+            )
+        })?;
         assert_eq!(cert.schema_version, SEMANTIC_CUTOFF_CERT_SCHEMA_VERSION);
         assert_eq!(cert.status, SemanticCutoffProofStatus::Pass);
         assert_eq!(cert.status_line, SEMANTIC_CUTOFF_PROOF_PASS);
@@ -1841,8 +1846,12 @@ mod tests {
             non_claims: default_semantic_cutoff_non_claims(),
         };
 
-        let cert = admit_semantic_cutoff_cert(&input)
-            .map_err(|rej| format!("proved rewrite trace must pass: {:?}", rej.cert.failure_codes))?;
+        let cert = admit_semantic_cutoff_cert(&input).map_err(|rej| {
+            format!(
+                "proved rewrite trace must pass: {:?}",
+                rej.cert.failure_codes
+            )
+        })?;
         assert_eq!(cert.status, SemanticCutoffProofStatus::Pass);
         assert!(cert.reuse_mantle_cas_outputs);
         Ok(())
@@ -1862,10 +1871,7 @@ mod tests {
             rule_hashes: vec![unproved_rule],
             params_canonical_json: "{}".to_string(),
             expected_output_blake3: input.noble_recipe.expected_output_blake3.clone(),
-            expected_canonical_ssa_blake3: input
-                .noble_recipe
-                .expected_canonical_ssa_blake3
-                .clone(),
+            expected_canonical_ssa_blake3: input.noble_recipe.expected_canonical_ssa_blake3.clone(),
             expected_contract_id: input.noble_recipe.expected_contract_id.clone(),
             expected_abi_id: input.noble_recipe.expected_abi_id.clone(),
         })

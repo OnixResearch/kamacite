@@ -1008,6 +1008,25 @@ fn parse_command(args: Vec<String>) -> CliResult<Command> {
             .map(Command::VerifyNickelEquivalence),
         "export-nickel-contracts" => vein_commands::parse_nickel_contracts_args(args_iter)
             .map(Command::ExportNickelContracts),
+        "vein" => {
+            let Some(subcommand) = args_iter.next() else {
+                return Err(CliError(
+                    "vein requires a subcommand (e.g. generate-domain-types, export-nickel-contracts)"
+                        .to_string(),
+                ));
+            };
+            match subcommand.as_str() {
+                "generate-domain-types" => {
+                    vein_commands::parse_generate_domain_types_args(args_iter)
+                        .map(Command::GenerateDomainTypes)
+                }
+                "export-nickel-contracts" => vein_commands::parse_nickel_contracts_args(args_iter)
+                    .map(Command::ExportNickelContracts),
+                "generate-quantities" => vein_commands::parse_generate_quantities_args(args_iter)
+                    .map(Command::GenerateQuantities),
+                other => Err(CliError(format!("unknown vein subcommand: {other}"))),
+            }
+        }
         "generate-domain-types" => vein_commands::parse_generate_domain_types_args(args_iter)
             .map(Command::GenerateDomainTypes),
         "generate-quantities" => vein_commands::parse_generate_quantities_args(args_iter)
@@ -4172,7 +4191,7 @@ fn print_help() {
          kamacite-validate validate-vein-proof-cert (--input PATH | --cert PATH [--cert-logical-path PATH] --summary PATH --lean-version TEXT) [--compiler-lab-audit PATH] [--out PATH] [--preserves-out PATH]\n\
          kamacite-validate verify-nickel-equivalence --before PATH --after PATH [--output PATH] [--evaluator-command PATH]\n\
          kamacite-validate export-nickel-contracts --file PATH [--file PATH ...] [--out PATH] [--preserves-out PATH] [--evaluator-command PATH]\n\
-         kamacite-validate generate-domain-types --file PATH [--file PATH ...] --out-dir DIR [--emit-crate CRATE_NAME] [--receipt-out PATH] [--preserves-out PATH] [--evaluator-command PATH]\n\
+         kamacite-validate [vein] generate-domain-types --file PATH [--file PATH ...] --out-dir DIR [--emit-crate CRATE_NAME | --emit-module] [--require-fleet-types] [--require-type NAME ...] [--expected-schema-blake3 HEX] [--receipt-out PATH] [--preserves-out PATH] [--evaluator-command PATH]\n\
          kamacite-validate generate-quantities --input PATH [--rust-out PATH] [--ts-out PATH] [--lean-out PATH] [--nssa-out PATH] [--receipt-out PATH] [--emit-crate DIR] [--crate-name NAME] [--json]"
     );
 }
