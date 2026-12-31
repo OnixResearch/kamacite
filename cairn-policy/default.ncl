@@ -1,6 +1,8 @@
 let Upstream = import "upstream-default.ncl" in
 let CairnTraceabilityProfile = {
   id = "cairn-default",
+  assurance_level = "declared",
+  anchor_kind = "exact_marker_bytes",
   requirement_sources = [
     { root = ".cairn/specs", source_kind = "accepted_specs", extensions = ["md"] },
   ],
@@ -13,6 +15,8 @@ let CairnTraceabilityProfile = {
 } in
 let SemanticOperationTraceabilityProfile = {
   id = "bind-effect-operation-semantic-identity",
+  assurance_level = "declared",
+  anchor_kind = "exact_marker_bytes",
   requirement_sources = [
     { root = ".cairn/specs/semantic-effect-operation-identity", source_kind = "accepted_specs", extensions = ["md"] },
     { root = ".cairn/specs/semantic-effect-operation-stack", source_kind = "accepted_specs", extensions = ["md"] },

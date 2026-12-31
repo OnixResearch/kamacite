@@ -27,7 +27,7 @@ let Canonicalization = std.contract.from_predicate (fun value =>
 ) in
 
 let Blake3HexContract = std.contract.from_predicate (fun value =>
-  std.is_string value && std.string.is_match "^[0-9a-fA-F]{64}$" value
+  std.is_string value && std.string.is_match "^[0-9a-f]{64}$" value
 ) in
 
 let Stage = std.contract.from_predicate (fun value =>
@@ -39,11 +39,15 @@ let Strictness = std.contract.from_predicate (fun value =>
 ) in
 
 let MarkerToken = std.contract.from_predicate (fun value =>
-  std.is_string value && std.string.is_match "^\\[(parallel|serial|depends:[^\\]]+)\\]$" value
+  std.is_string value && std.string.is_match "^\\[(parallel|serial|depends:[^\\]]+|task:[^\\]]+|after:[^\\]]+)\\]$" value
 ) in
 
 let MarkerKind = std.contract.from_predicate (fun value =>
-  std.is_string value && (value == "literal" || value == "depends-prefix")
+  std.is_string value
+  && (value == "literal"
+    || value == "depends-prefix"
+    || value == "task-id-prefix"
+    || value == "task-predecessor-prefix")
 ) in
 
 let Severity = std.contract.from_predicate (fun value =>
@@ -111,7 +115,7 @@ let WorkflowPathKind = std.contract.from_predicate (fun value =>
 ) in
 
 let WorkflowStructuralAdmission = std.contract.from_predicate (fun value =>
-  std.is_string value && (value == "proposal" || value == "delta_specs" || value == "design" || value == "tasks" || value == "markdown" || value == "acceptance" || value == "risk" || value == "verification" || value == "semantic_review")
+  std.is_string value && (value == "proposal" || value == "delta_specs" || value == "design" || value == "tasks" || value == "markdown" || value == "acceptance" || value == "risk" || value == "verification" || value == "semantic_review" || value == "outcome_machine")
 ) in
 
 let WorkflowSpecEffect = std.contract.from_predicate (fun value =>
@@ -136,6 +140,14 @@ let TraceabilityEvidenceSourceKind = std.contract.from_predicate (fun value =>
 
 let TraceabilityMarkerVerb = std.contract.from_predicate (fun value =>
   std.is_string value && (value == "impl" || value == "verify" || value == "depends" || value == "related")
+) in
+
+let TraceabilityAssuranceLevel = std.contract.from_predicate (fun value =>
+  std.is_string value && value == "declared"
+) in
+
+let TraceabilityAnchorKind = std.contract.from_predicate (fun value =>
+  std.is_string value && (value == "exact_marker_bytes" || value == "rust_item_v1")
 ) in
 
 let TraceabilityExtension = std.contract.from_predicate (fun value =>
@@ -194,6 +206,10 @@ let GeneratedWorkflowAdapterFormat = std.contract.from_predicate (fun value =>
   std.is_string value && (
     value == "agent-skills" || value == "claude" || value == "codex"
   )
+) in
+
+let GeneratedWorkflowNativeLayout = std.contract.from_predicate (fun value =>
+  std.is_string value && value == ".cairn"
 ) in
 
 let DeveloperLoopEffectPosture = std.contract.from_predicate (fun value =>
@@ -320,6 +336,28 @@ let DeveloperLoopStatusClass = std.contract.from_predicate (fun value =>
     permission | GeneratedWorkflowPermission,
   },
 
+  GeneratedWorkflowCommand = {
+    id | NonEmptyString,
+    command_class | NonEmptyString,
+    invocation | NonEmptyString,
+  },
+
+  GeneratedWorkflowEntryGuide = {
+    id | NonEmptyString,
+    version | PositiveNumber,
+    goal | NonEmptyString,
+    layout | GeneratedWorkflowNativeLayout,
+    discovery_routes | NonEmptyArray | Array NonEmptyString,
+    readiness_routes | NonEmptyArray | Array NonEmptyString,
+    stage_route | NonEmptyString,
+    profile_route | NonEmptyString,
+    profiles | NonEmptyArray | Array NonEmptyString,
+    boundaries | NonEmptyArray | Array NonEmptyString,
+    required_evidence | NonEmptyArray | Array NonEmptyString,
+    max_bytes | PositiveNumber,
+    max_stage_route_bytes | PositiveNumber,
+  },
+
   GeneratedWorkflowDescriptor = {
     id | NonEmptyString,
     version | PositiveNumber,
@@ -330,6 +368,7 @@ let DeveloperLoopStatusClass = std.contract.from_predicate (fun value =>
     mutation_class | GeneratedWorkflowMutationClass,
     progress_rule | NonEmptyString,
     immediate_action | NonEmptyString,
+    immediate_action_commands | Array NonEmptyString | default = [],
     output_shape | NonEmptyString,
     constraints | NonEmptyArray | Array NonEmptyString,
     non_claims | NonEmptyArray | Array NonEmptyString,
@@ -350,6 +389,8 @@ let DeveloperLoopStatusClass = std.contract.from_predicate (fun value =>
     schema | NonEmptyString,
     generator_version | NonEmptyString,
     command_classes | NonEmptyArray | Array GeneratedWorkflowCommandClass,
+    command_catalog | NonEmptyArray | Array GeneratedWorkflowCommand,
+    entry | GeneratedWorkflowEntryGuide,
     descriptors | NonEmptyArray | Array GeneratedWorkflowDescriptor,
     adapters | NonEmptyArray | Array GeneratedWorkflowAdapter,
     bounds | GeneratedWorkflowBounds,
@@ -561,6 +602,9 @@ let DeveloperLoopStatusClass = std.contract.from_predicate (fun value =>
     requirement_sources | NonEmptyArray | Array TraceabilityRequirementSource,
     evidence_sources | NonEmptyArray | Array TraceabilityEvidenceSource,
     marker_verbs | NonEmptyArray | Array TraceabilityMarkerVerb,
+    assurance_level | TraceabilityAssuranceLevel,
+    anchor_kind | TraceabilityAnchorKind,
+    rust_configuration_path | SafeRelativePath | optional,
   },
 
   TraceabilityPolicy = {
